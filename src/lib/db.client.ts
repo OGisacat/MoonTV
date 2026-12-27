@@ -425,12 +425,8 @@ async function handleDatabaseOperationFailure(
         eventName = 'playRecordsUpdated';
         break;
       case 'favorites':
-        freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        eventName = 'favoritesUpdated';
-        break;
+        await readCloudFavorites(true);
+        return;
       case 'searchHistory':
         freshData = await fetchFromApi<string[]>(`/api/searchhistory`);
         cacheManager.cacheSearchHistory(freshData);
@@ -961,57 +957,123 @@ export async function deleteSearchHistory(keyword: string): Promise<void> {
 
 // ---------------- 收藏相关 API ----------------
 
-/**
- * 获取全部收藏。
- * 数据库存储模式下使用混合缓存策略：优先返回缓存数据，后台异步同步最新数据。
- */
-export async function getAllFavorites(): Promise<Record<string, Favorite>> {
-  // 服务器端渲染阶段直接返回空
-  if (typeof window === 'undefined') {
-    return {};
+type Favorites = Record<string, Favorite>;
+
+interface FavoritesSession {
+  username?: string;
+  timestamp?: number;
+  writes: number;
+  failedWrite?: unknown;
+  pending?: {
+    cached: Favorites | null;
+    fresh: Promise<Favorites>;
+    notify: boolean;
+  };
+}
+
+// 同一登录会话的所有卡片共享一次读取。切换账号或重新登录后丢弃旧响应。
+let favoritesSession: FavoritesSession | undefined;
+
+function currentFavoritesSession(): FavoritesSession {
+  const { username, timestamp } = getAuthInfoFromBrowserCookie() || {};
+  if (
+    !favoritesSession ||
+    favoritesSession.username !== username ||
+    favoritesSession.timestamp !== timestamp
+  ) {
+    favoritesSession = { username, timestamp, writes: 0 };
+  }
+  return favoritesSession;
+}
+
+function publishFavorites(data: Favorites) {
+  cacheManager.cacheFavorites(data);
+  window.dispatchEvent(new CustomEvent('favoritesUpdated', { detail: data }));
+}
+
+async function readCloudFavorites(forceRefresh = false): Promise<Favorites> {
+  const session = currentFavoritesSession();
+  if (session.writes) return cacheManager.getCachedFavorites() || {};
+
+  if (!session.pending) {
+    const cached = cacheManager.getCachedFavorites();
+    const fresh: Promise<Favorites> = fetchFromApi<Favorites>('/api/favorites')
+      .then((data) => {
+        if (session !== currentFavoritesSession()) return {};
+        if (session.pending?.fresh !== fresh) {
+          return cacheManager.getCachedFavorites() || {};
+        }
+        session.pending.cached = data;
+        if (
+          session.pending.notify ||
+          (cached && JSON.stringify(cached) !== JSON.stringify(data))
+        ) {
+          publishFavorites(data);
+        } else if (!cached) {
+          cacheManager.cacheFavorites(data);
+        }
+        return data;
+      })
+      .catch((err) => {
+        if (session !== currentFavoritesSession()) return {};
+        if (session.pending?.fresh !== fresh) {
+          return cacheManager.getCachedFavorites() || {};
+        }
+        const message = cached ? '后台同步收藏失败' : '获取收藏失败';
+        console.warn(message, err);
+        triggerGlobalError(message);
+        return cached || {};
+      })
+      .finally(() => {
+        if (session.pending?.fresh === fresh) session.pending = undefined;
+      });
+    session.pending = { cached, fresh, notify: false };
   }
 
-  // 数据库存储模式：使用混合缓存策略（包括 redis 和 upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 优先从缓存获取数据
-    const cachedData = cacheManager.getCachedFavorites();
+  if (forceRefresh) {
+    session.pending.notify = true;
+    return session.pending.fresh;
+  }
+  return session.pending.cached ?? session.pending.fresh;
+}
 
-    if (cachedData) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedData) !== JSON.stringify(freshData)) {
-            cacheManager.cacheFavorites(freshData);
-            // 触发数据更新事件
-            window.dispatchEvent(
-              new CustomEvent('favoritesUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步收藏失败:', err);
-          triggerGlobalError('后台同步收藏失败');
-        });
-
-      return cachedData;
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        return freshData;
-      } catch (err) {
-        console.error('获取收藏失败:', err);
-        triggerGlobalError('获取收藏失败');
-        return {};
-      }
+// 开始写入时废弃旧请求，所有并发写入结束后再统一处理失败回滚。
+async function writeCloudFavorites(
+  data: Favorites,
+  url: string,
+  options: RequestInit,
+  errorMessage: string
+): Promise<void> {
+  const session = currentFavoritesSession();
+  session.pending = undefined;
+  session.writes++;
+  try {
+    publishFavorites(data);
+    await fetchWithAuth(url, options);
+  } catch (err) {
+    session.failedWrite = err;
+    if (session === currentFavoritesSession()) triggerGlobalError(errorMessage);
+    throw err;
+  } finally {
+    session.writes--;
+    if (
+      !session.writes &&
+      session.failedWrite &&
+      session === currentFavoritesSession()
+    ) {
+      const error = session.failedWrite;
+      session.failedWrite = undefined;
+      await handleDatabaseOperationFailure('favorites', error);
     }
   }
+}
+
+/**
+ * 获取全部收藏，优先返回缓存数据，后台异步同步最新数据。
+ */
+export async function getAllFavorites(): Promise<Favorites> {
+  if (typeof window === 'undefined') return {};
+  if (STORAGE_TYPE !== 'localstorage') return readCloudFavorites();
 
   // localStorage 模式
   try {
@@ -1038,33 +1100,18 @@ export async function saveFavorite(
 
   // 数据库存储模式：乐观更新策略（包括 redis 和 upstash）
   if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedFavorites = cacheManager.getCachedFavorites() || {};
-    cachedFavorites[key] = favorite;
-    cacheManager.cacheFavorites(cachedFavorites);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: cachedFavorites,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth('/api/favorites', {
+    const data = cacheManager.getCachedFavorites() || {};
+    data[key] = favorite;
+    return writeCloudFavorites(
+      data,
+      '/api/favorites',
+      {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ key, favorite }),
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      triggerGlobalError('保存收藏失败');
-      throw err;
-    }
-    return;
+      },
+      '保存收藏失败'
+    );
   }
 
   // localStorage 模式
@@ -1101,29 +1148,14 @@ export async function deleteFavorite(
 
   // 数据库存储模式：乐观更新策略（包括 redis 和 upstash）
   if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedFavorites = cacheManager.getCachedFavorites() || {};
-    delete cachedFavorites[key];
-    cacheManager.cacheFavorites(cachedFavorites);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: cachedFavorites,
-      })
+    const data = cacheManager.getCachedFavorites() || {};
+    delete data[key];
+    return writeCloudFavorites(
+      data,
+      `/api/favorites?key=${encodeURIComponent(key)}`,
+      { method: 'DELETE' },
+      '删除收藏失败'
     );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth(`/api/favorites?key=${encodeURIComponent(key)}`, {
-        method: 'DELETE',
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      triggerGlobalError('删除收藏失败');
-      throw err;
-    }
-    return;
   }
 
   // localStorage 模式
@@ -1156,52 +1188,8 @@ export async function isFavorited(
   source: string,
   id: string
 ): Promise<boolean> {
-  const key = generateStorageKey(source, id);
-
-  // 数据库存储模式：使用混合缓存策略（包括 redis 和 upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    const cachedFavorites = cacheManager.getCachedFavorites();
-
-    if (cachedFavorites) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedFavorites) !== JSON.stringify(freshData)) {
-            cacheManager.cacheFavorites(freshData);
-            // 触发数据更新事件
-            window.dispatchEvent(
-              new CustomEvent('favoritesUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步收藏失败:', err);
-          triggerGlobalError('后台同步收藏失败');
-        });
-
-      return !!cachedFavorites[key];
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        return !!freshData[key];
-      } catch (err) {
-        console.error('检查收藏状态失败:', err);
-        triggerGlobalError('检查收藏状态失败');
-        return false;
-      }
-    }
-  }
-
-  // localStorage 模式
   const allFavorites = await getAllFavorites();
-  return !!allFavorites[key];
+  return !!allFavorites[generateStorageKey(source, id)];
 }
 
 /**
@@ -1252,28 +1240,12 @@ export async function clearAllPlayRecords(): Promise<void> {
 export async function clearAllFavorites(): Promise<void> {
   // 数据库存储模式：乐观更新策略（包括 redis 和 upstash）
   if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    cacheManager.cacheFavorites({});
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: {},
-      })
+    return writeCloudFavorites(
+      {},
+      '/api/favorites',
+      { method: 'DELETE', headers: { 'Content-Type': 'application/json' } },
+      '清空收藏失败'
     );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth(`/api/favorites`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      triggerGlobalError('清空收藏失败');
-      throw err;
-    }
-    return;
   }
 
   // localStorage 模式
@@ -1294,6 +1266,7 @@ export async function clearAllFavorites(): Promise<void> {
  */
 export function clearUserCache(): void {
   if (STORAGE_TYPE !== 'localstorage') {
+    favoritesSession = undefined;
     cacheManager.clearUserCache();
   }
 }
@@ -1307,10 +1280,10 @@ export async function refreshAllCache(): Promise<void> {
 
   try {
     // 并行刷新所有数据
-    const [playRecords, favorites, searchHistory, skipConfigs] =
+    const [playRecords, , searchHistory, skipConfigs] =
       await Promise.allSettled([
         fetchFromApi<Record<string, PlayRecord>>(`/api/playrecords`),
-        fetchFromApi<Record<string, Favorite>>(`/api/favorites`),
+        readCloudFavorites(true),
         fetchFromApi<string[]>(`/api/searchhistory`),
         fetchFromApi<Record<string, SkipConfig>>(`/api/skipconfigs`),
       ]);
@@ -1320,15 +1293,6 @@ export async function refreshAllCache(): Promise<void> {
       window.dispatchEvent(
         new CustomEvent('playRecordsUpdated', {
           detail: playRecords.value,
-        })
-      );
-    }
-
-    if (favorites.status === 'fulfilled') {
-      cacheManager.cacheFavorites(favorites.value);
-      window.dispatchEvent(
-        new CustomEvent('favoritesUpdated', {
-          detail: favorites.value,
         })
       );
     }
