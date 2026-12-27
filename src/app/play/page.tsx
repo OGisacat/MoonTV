@@ -31,6 +31,7 @@ import {
 } from '@/lib/playback-history';
 import { createPlaybackOptions } from '@/lib/playback-options';
 import { bindPlayerScreen, shouldIgnorePlayerShortcut } from '@/lib/player-screen';
+import { bindTouchProgress } from '@/lib/touch-progress';
 import type { SearchResult, SkipConfig } from '@/lib/types';
 import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
 
@@ -1500,6 +1501,7 @@ function PlayPageClient() {
       });
 
       screenRef.current = bindPlayerScreen(artPlayerRef.current, artRef.current);
+      bindTouchProgress(artPlayerRef.current);
       if (restoreLandscape) screenRef.current.toggleLandscape();
       showExactPlaybackRates(artPlayerRef.current);
       playback.attach(artPlayerRef.current, () => {
