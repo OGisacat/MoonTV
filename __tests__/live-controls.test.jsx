@@ -39,10 +39,17 @@ beforeEach(async () => {
   window.RUNTIME_CONFIG = { ENABLE_WEB_LIVE: true };
   HTMLElement.prototype.scrollTo = jest.fn();
   players = [];
-  Artplayer.mockImplementation(({ url }) => {
+  Artplayer.mockImplementation((option) => {
     const player = {
-      url,
+      option,
+      url: option.url,
+      notice: {},
+      pause: jest.fn(),
+      setting: {
+        find: (name) => option.settings.find((item) => item.name === name),
+      },
       video: Object.assign(document.createElement('video'), {
+        autoplay: option.autoplay,
         pause: jest.fn(),
         load: jest.fn(),
       }),
@@ -74,9 +81,78 @@ beforeEach(async () => {
 
 afterEach(() => {
   jest.useRealTimers();
+  localStorage.removeItem('moontv_background_playback');
   global.fetch = originalFetch;
   delete window.RUNTIME_CONFIG;
   delete HTMLElement.prototype.scrollTo;
+});
+
+it('offers background playback and a sleep timer without an episode option on live TV', () => {
+  const [player] = players;
+  expect(player.option.setting).toBe(true);
+  const background = player.setting.find('background-playback');
+  expect(background).toMatchObject({ html: '后台播放', switch: false });
+  expect(background.onSwitch.call(player)).toBe(true);
+  expect(background.onSwitch.call(player)).toBe(false);
+  const timer = player.setting.find('sleep-timer');
+  expect(timer.html).toBe('定时关闭');
+  expect(timer.selector.map((item) => item.html)).not.toContain('播完本集');
+});
+
+it('keeps the original deadline when changing channels and pauses only the new player', async () => {
+  const minute = 60_000;
+  const [first] = players;
+  const timer = first.setting.find('sleep-timer');
+  const preset = timer.selector.find((item) => item.html === '15 分钟');
+  timer.onSelect.call(first, preset);
+  act(() => jest.advanceTimersByTime(5 * minute));
+  await click(screen.getByTitle('频道2'));
+
+  expect(first.destroy).toHaveBeenCalledTimes(1);
+  const current = players[1];
+  expect(current.url).toContain('2.m3u8');
+  const activeTimer = current.setting.find('sleep-timer');
+  expect(activeTimer.tooltip).toBe('剩余 10 分钟');
+  expect(current.video.autoplay).toBe(true);
+  act(() => jest.advanceTimersByTime(10 * minute - 1));
+  expect(current.pause).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(1));
+  expect(current.pause).toHaveBeenCalledTimes(1);
+  expect(current.video.autoplay).toBe(false);
+  expect(current.notice.show).toContain('已暂停播放');
+  expect(activeTimer.tooltip).toBe('不限时');
+  expect(activeTimer.selector.filter((item) => item.default)).toEqual([
+    expect.objectContaining({ html: '不限时' }),
+  ]);
+  expect(first.pause).not.toHaveBeenCalled();
+});
+
+it('does not autoplay when the timer expires during a channel precheck', async () => {
+  const [first] = players;
+  const timer = first.setting.find('sleep-timer');
+  timer.onSelect.call(
+    first,
+    timer.selector.find((item) => item.value === 15)
+  );
+  const previous = global.fetch;
+  let finish;
+  global.fetch = jest.fn((url, options) => {
+    if (url.includes('/precheck?')) {
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    }
+    return previous(url, options);
+  });
+  await click(screen.getByTitle('频道2'));
+  expect(first.destroy).toHaveBeenCalledTimes(1);
+  act(() => jest.advanceTimersByTime(15 * 60_000));
+  expect(first.pause).not.toHaveBeenCalled();
+  await act(async () => {
+    finish(response({}));
+  });
+  expect(players[1].option.autoplay).toBe(false);
+  expect(players[1].setting.find('sleep-timer').tooltip).toBe('不限时');
 });
 
 it('keeps the current live stream when clicked again and loads its initial guide', async () => {

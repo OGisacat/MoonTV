@@ -15,6 +15,7 @@ import {
   saveFavorite,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
+import { createPlaybackOptions } from '@/lib/playback-options';
 import { bindPlayerScreen, shouldIgnorePlayerShortcut } from '@/lib/player-screen';
 import { parseCustomTimeFormat } from '@/lib/time';
 
@@ -217,6 +218,7 @@ function LivePageClient() {
   // 播放器引用
   const artPlayerRef = useRef<any>(null);
   const screenRef = useRef<ReturnType<typeof bindPlayerScreen> | null>(null);
+  const [playback] = useState(() => createPlaybackOptions({ live: true }));
   const artRef = useRef<HTMLDivElement | null>(null);
 
   // 分组标签滚动相关
@@ -395,6 +397,7 @@ function LivePageClient() {
 
       // 首先销毁当前播放器
       cleanupPlayer();
+      playback.resume();
 
       // 重置不支持的类型状态
       setUnsupportedType(null);
@@ -421,6 +424,7 @@ function LivePageClient() {
   const handleChannelChange = (channel: LiveChannel) => {
     if (isSwitchingSource || currentChannel?.id === channel.id) return;
     cleanupPlayer();
+    playback.resume();
     setCurrentChannel(channel);
   };
 
@@ -492,6 +496,7 @@ function LivePageClient() {
     // 重置不支持的类型状态
     setUnsupportedType(null);
 
+    playback.detach();
     screenRef.current?.destroy();
     screenRef.current = null;
     if (artPlayerRef.current) {
@@ -859,12 +864,13 @@ function LivePageClient() {
           volume: 0.7,
           isLive: true, // 设置为直播模式
           muted: false,
-          autoplay: true,
+          autoplay: playback.autoplay,
           pip: true,
           autoSize: false,
           autoMini: false,
           screenshot: false,
-          setting: false,
+          setting: true,
+          settings: playback.settings(),
           loop: false,
           flip: false,
           playbackRate: false,
@@ -896,6 +902,7 @@ function LivePageClient() {
         });
 
         screenRef.current = bindPlayerScreen(artPlayerRef.current, artRef.current);
+        playback.attach(artPlayerRef.current, () => currentChannel.name);
         // 监听播放器事件
         artPlayerRef.current.on('ready', () => {
           setError(null);

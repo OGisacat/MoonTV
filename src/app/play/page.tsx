@@ -8,6 +8,7 @@ import { Heart } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useRef, useState } from 'react';
 
+import { isIOSMobileDevice } from '@/lib/background-playback';
 import type { PlayRecord } from '@/lib/db.client';
 import {
   deleteFavorite,
@@ -28,6 +29,7 @@ import {
   resolvePosition,
   updatedWatched,
 } from '@/lib/playback-history';
+import { createPlaybackOptions } from '@/lib/playback-options';
 import { bindPlayerScreen, shouldIgnorePlayerShortcut } from '@/lib/player-screen';
 import type { SearchResult, SkipConfig } from '@/lib/types';
 import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
@@ -50,15 +52,6 @@ interface WakeLockSentinel {
   release(): Promise<void>;
   addEventListener(type: 'release', listener: () => void): void;
   removeEventListener(type: 'release', listener: () => void): void;
-}
-
-function isIOSMobileDevice(): boolean {
-  if (typeof navigator === 'undefined') return false;
-
-  return (
-    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-  );
 }
 
 function formatTime(seconds: number): string {
@@ -232,6 +225,15 @@ function PlayPageClient() {
   const artRef = useRef<HTMLDivElement | null>(null);
   const mobileTapTimerRef = useRef<NodeJS.Timeout | null>(null);
   const screenRef = useRef<ReturnType<typeof bindPlayerScreen> | null>(null);
+  const [playback] = useState(() =>
+    createPlaybackOptions({
+      onStop() {
+        cancelAutoNext();
+        if (mobileTapTimerRef.current) clearTimeout(mobileTapTimerRef.current);
+        mobileTapTimerRef.current = null;
+      },
+    })
+  );
 
   // Wake Lock 相关
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
@@ -517,7 +519,7 @@ function PlayPageClient() {
   // Wake Lock 相关函数
   const requestWakeLock = async () => {
     try {
-      if ('wakeLock' in navigator) {
+      if (!document.hidden && !wakeLockRef.current && 'wakeLock' in navigator) {
         wakeLockRef.current = await (navigator as any).wakeLock.request(
           'screen'
         );
@@ -544,6 +546,7 @@ function PlayPageClient() {
   const cleanupPlayer = () => {
     cancelAutoNext();
     canSaveRef.current = false;
+    playback.detach();
     screenRef.current?.destroy();
     screenRef.current = null;
 
@@ -930,6 +933,7 @@ function PlayPageClient() {
     cancelAutoNext();
     const current = currentEpisodeIndexRef.current;
     if (index === current) return;
+    playback.resume();
     saveCurrentPlayProgress();
     canSaveRef.current = episodes[index] === episodes[current];
     resumeTimeRef.current = null;
@@ -1214,6 +1218,13 @@ function PlayPageClient() {
 
     // 非WebKit浏览器且播放器已存在，使用switch方法切换
     if (!isWebkit && artPlayerRef.current) {
+      // Artplayer normally remembers playing=true and starts again on canplay.
+      // During a countdown let the media element handle autoplay instead so
+      // expiry while a new episode is loading can still cancel it.
+      if (playback.timed && artPlayerRef.current.playing) {
+        artPlayerRef.current.pause();
+      }
+      artPlayerRef.current.video.autoplay = playback.autoplay;
       artPlayerRef.current.switch = videoUrl;
       artPlayerRef.current.title = `${videoTitle} - 第${currentEpisodeIndex + 1
         }集`;
@@ -1266,7 +1277,7 @@ function PlayPageClient() {
         volume: 0.7,
         isLive: false,
         muted: false,
-        autoplay: true,
+        autoplay: playback.autoplay,
         pip: true,
         autoSize: false,
         autoMini: false,
@@ -1368,6 +1379,7 @@ function PlayPageClient() {
             '<img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MCIgaGVpZ2h0PSI1MCIgdmlld0JveD0iMCAwIDUwIDUwIj48cGF0aCBkPSJNMjUuMjUxIDYuNDYxYy0xMC4zMTggMC0xOC42ODMgOC4zNjUtMTguNjgzIDE4LjY4M2g0LjA2OGMwLTguMDcgNi41NDUtMTQuNjE1IDE0LjYxNS0xNC42MTVWNi40NjF6IiBmaWxsPSIjMDA5Njg4Ij48YW5pbWF0ZVRyYW5zZm9ybSBhdHRyaWJ1dGVOYW1lPSJ0cmFuc2Zvcm0iIGF0dHJpYnV0ZVR5cGU9IlhNTCIgZHVyPSIxcyIgZnJvbT0iMCAyNSAyNSIgcmVwZWF0Q291bnQ9ImluZGVmaW5pdGUiIHRvPSIzNjAgMjUgMjUiIHR5cGU9InJvdGF0ZSIvPjwvcGF0aD48L3N2Zz4=">',
         },
         settings: [
+          ...playback.settings(),
           {
             html: '去广告',
             icon: '<text x="50%" y="50%" font-size="20" font-weight="bold" text-anchor="middle" dominant-baseline="middle" fill="#ffffff">AD</text>',
@@ -1490,6 +1502,13 @@ function PlayPageClient() {
       screenRef.current = bindPlayerScreen(artPlayerRef.current, artRef.current);
       if (restoreLandscape) screenRef.current.toggleLandscape();
       showExactPlaybackRates(artPlayerRef.current);
+      playback.attach(artPlayerRef.current, () => {
+        const index = currentEpisodeIndexRef.current;
+        const detail = detailRef.current;
+        if (!detail || detail.episodes.length <= 1) return videoTitleRef.current;
+        const episode = detail.episodes_titles?.[index] || `第${index + 1}集`;
+        return `${videoTitleRef.current} · ${episode}`;
+      });
 
       if (isMobileDevice) {
         artPlayerRef.current.on('click', () => {
@@ -1608,6 +1627,7 @@ function PlayPageClient() {
         if (
           !canSaveRef.current ||
           switchingRef.current ||
+          !playback.canContinue() ||
           !skipConfigRef.current.enable
         ) return;
 
@@ -1637,6 +1657,7 @@ function PlayPageClient() {
           currentTime >
           artPlayerRef.current.duration + skipConfigRef.current.outro_time
         ) {
+          if (!playback.canContinue(true)) return;
           if (
             currentEpisodeIndexRef.current <
             (detailRef.current?.episodes?.length || 1) - 1
@@ -1663,7 +1684,11 @@ function PlayPageClient() {
         releaseWakeLock();
 
         cancelAutoNext();
-        if (!canSaveRef.current || switchingRef.current) return;
+        if (
+          !canSaveRef.current ||
+          switchingRef.current ||
+          !playback.canContinue(true)
+        ) return;
         const idx = currentEpisodeIndexRef.current;
         const source = detailRef.current;
         if (source && idx + 1 < source.episodes.length) {
@@ -1672,7 +1697,8 @@ function PlayPageClient() {
             if (
               player === artPlayerRef.current &&
               source === detailRef.current &&
-              idx === currentEpisodeIndexRef.current
+              idx === currentEpisodeIndexRef.current &&
+              playback.canContinue(true)
             )
               handleNextEpisode();
           }, 1000);

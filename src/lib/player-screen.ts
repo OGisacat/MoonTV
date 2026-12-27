@@ -13,7 +13,14 @@ function themeMeta() {
 
 // Keep the user's current preference even if the system theme changes mid-video.
 export function setThemeColor(theme?: string) {
-  const color = theme === 'dark' ? '#0c111c' : '#f9fbfe';
+  // Keep the Home Screen status bar consistent with the launch metadata.
+  const standalone = (navigator as Navigator & { standalone?: boolean })
+    .standalone;
+  const color = standalone
+    ? '#000000'
+    : theme === 'dark'
+    ? '#0c111c'
+    : '#f9fbfe';
   const meta = themeMeta();
   if (document.documentElement.classList.contains('player-fullscreen')) {
     meta.dataset.pageColor = color;
@@ -56,16 +63,28 @@ export function bindPlayerScreen(art: Artplayer, container: HTMLElement) {
   let hideTimer: ReturnType<typeof setTimeout>;
   const viewport = window.visualViewport;
   const button = art.controls?.['ios-manual-landscape'];
-  const syncColor = () => setFullscreenColor(manual || native || web);
+  // A real, non-rotated edge also works in standalone mode where iOS can
+  // report a zero safe-area inset and ignore the full-viewport backdrop.
+  const edge = document.createElement('div');
+  edge.className = 'player-top-edge';
+  edge.setAttribute('aria-hidden', 'true');
+  const syncColor = () => {
+    const active = manual || native || web;
+    setFullscreenColor(active);
+    if (active && !edge.isConnected) document.body.appendChild(edge);
+    if (!active) edge.remove();
+  };
 
   function resize() {
     const width = viewport?.width ?? window.innerWidth;
     const height = viewport?.height ?? window.innerHeight;
-    const top = (viewport?.offsetTop ?? 0) + height / 2;
-    // After rotation the left edge of the player sits at the top of the phone.
+    const inset = edge.offsetHeight;
+    // Reserve the top edge before rotating so it never covers controls.
     container.style.left = `${(viewport?.offsetLeft ?? 0) + width / 2}px`;
-    container.style.top = `calc(${top}px + env(safe-area-inset-top, 0px) / 2)`;
-    container.style.width = `calc(${height}px - env(safe-area-inset-top, 0px))`;
+    container.style.top = `${
+      (viewport?.offsetTop ?? 0) + (height + inset) / 2
+    }px`;
+    container.style.width = `${height - inset}px`;
     container.style.height = `${width}px`;
     art.emit('resize');
   }
@@ -148,6 +167,7 @@ export function bindPlayerScreen(art: Artplayer, container: HTMLElement) {
       art.video.removeEventListener('webkitbeginfullscreen', begin);
       art.video.removeEventListener('webkitendfullscreen', end);
       document.removeEventListener('keydown', onEscape);
+      edge.remove();
       setFullscreenColor(false);
     },
   };
