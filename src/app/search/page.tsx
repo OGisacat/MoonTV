@@ -28,17 +28,15 @@ function SearchPageClient() {
 
   const router = useRouter();
   const searchParams = useSearchParams();
-  const currentQueryRef = useRef<string>('');
+  const activeQuery = searchParams.get('q')?.trim() || '';
+  const [retry, setRetry] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [showResults, setShowResults] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
-  const eventSourceRef = useRef<EventSource | null>(null);
   const [totalSources, setTotalSources] = useState(0);
   const [completedSources, setCompletedSources] = useState(0);
-  const pendingResultsRef = useRef<SearchResult[]>([]);
-  const flushTimerRef = useRef<number | null>(null);
   const [useFluidSearch, setUseFluidSearch] = useState(true);
   // 聚合卡片 refs 与聚合统计缓存
   const groupRefs = useRef<Map<string, React.RefObject<VideoCardHandle>>>(new Map());
@@ -117,7 +115,7 @@ function SearchPageClient() {
 
   // 在“无排序”场景用于每个源批次的预排序：完全匹配标题优先，其次年份倒序，未知年份最后
   const sortBatchForNoOrder = (items: SearchResult[]) => {
-    const q = currentQueryRef.current.trim();
+    const q = activeQuery;
     return items.slice().sort((a, b) => {
       const aExact = (a.title || '').trim() === q;
       const bExact = (b.title || '').trim() === q;
@@ -283,8 +281,8 @@ function SearchPageClient() {
       if (yearComp !== 0) return yearComp;
 
       // 年份相同时，精确匹配在前
-      const aExactMatch = a.title === searchQuery.trim();
-      const bExactMatch = b.title === searchQuery.trim();
+      const aExactMatch = a.title === activeQuery;
+      const bExactMatch = b.title === activeQuery;
       if (aExactMatch && !bExactMatch) return -1;
       if (!aExactMatch && bExactMatch) return 1;
 
@@ -293,7 +291,7 @@ function SearchPageClient() {
         a.title.localeCompare(b.title) :
         b.title.localeCompare(a.title);
     });
-  }, [searchResults, filterAll, searchQuery]);
+  }, [searchResults, filterAll, activeQuery]);
 
   // 聚合：应用筛选与排序
   const filteredAggResults = useMemo(() => {
@@ -322,8 +320,8 @@ function SearchPageClient() {
       if (yearComp !== 0) return yearComp;
 
       // 年份相同时，精确匹配在前
-      const aExactMatch = a[1][0].title === searchQuery.trim();
-      const bExactMatch = b[1][0].title === searchQuery.trim();
+      const aExactMatch = a[1][0].title === activeQuery;
+      const bExactMatch = b[1][0].title === activeQuery;
       if (aExactMatch && !bExactMatch) return -1;
       if (!aExactMatch && bExactMatch) return 1;
 
@@ -334,7 +332,7 @@ function SearchPageClient() {
         aTitle.localeCompare(bTitle) :
         bTitle.localeCompare(aTitle);
     });
-  }, [aggregatedResults, filterAgg, searchQuery]);
+  }, [aggregatedResults, filterAgg, activeQuery]);
 
   useEffect(() => {
     // 无搜索参数时聚焦搜索框
@@ -342,18 +340,6 @@ function SearchPageClient() {
 
     // 初始加载搜索历史
     getSearchHistory().then(setSearchHistory);
-
-    // 读取流式搜索设置
-    if (typeof window !== 'undefined') {
-      const savedFluidSearch = localStorage.getItem('fluidSearch');
-      const defaultFluidSearch =
-        (window as any).RUNTIME_CONFIG?.FLUID_SEARCH !== false;
-      if (savedFluidSearch !== null) {
-        setUseFluidSearch(JSON.parse(savedFluidSearch));
-      } else if (defaultFluidSearch !== undefined) {
-        setUseFluidSearch(defaultFluidSearch);
-      }
-    }
 
     // 监听搜索历史更新事件
     const unsubscribe = subscribeToDataUpdates(
@@ -402,180 +388,116 @@ function SearchPageClient() {
   }, []);
 
   useEffect(() => {
-    // 当搜索参数变化时更新搜索状态
-    const query = searchParams.get('q') || '';
-    currentQueryRef.current = query.trim();
+    setSearchQuery(activeQuery);
+    setShowSuggestions(false);
+    setShowResults(Boolean(activeQuery));
+    setIsLoading(Boolean(activeQuery));
+    setSearchResults([]);
+    setTotalSources(0);
+    setCompletedSources(0);
+    groupRefs.current.clear();
+    groupStatsRef.current.clear();
+    if (!activeQuery) return;
 
-    if (query) {
-      setSearchQuery(query);
-      // 新搜索：关闭旧连接并清空结果
-      if (eventSourceRef.current) {
-        try { eventSourceRef.current.close(); } catch { }
-        eventSourceRef.current = null;
-      }
-      setSearchResults([]);
-      setTotalSources(0);
-      setCompletedSources(0);
-      // 清理缓冲
-      pendingResultsRef.current = [];
-      if (flushTimerRef.current) {
-        clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
-      }
-      setIsLoading(true);
-      setShowResults(true);
+    // 筛选项来自上次的结果，新关键词下不可沿用。
+    const resetFilters = ({ yearOrder }: typeof filterAll) => ({
+      source: 'all',
+      title: 'all',
+      year: 'all',
+      yearOrder,
+    });
+    setFilterAll(resetFilters);
+    setFilterAgg(resetFilters);
+    const saved = localStorage.getItem('fluidSearch');
+    const fluid =
+      saved === null
+        ? (window as any).RUNTIME_CONFIG?.FLUID_SEARCH !== false
+        : saved === 'true';
+    setUseFluidSearch(fluid);
+    addSearchHistory(activeQuery);
 
-      const trimmed = query.trim();
-
-      // 每次搜索时重新读取设置，确保使用最新的配置
-      let currentFluidSearch = useFluidSearch;
-      if (typeof window !== 'undefined') {
-        const savedFluidSearch = localStorage.getItem('fluidSearch');
-        if (savedFluidSearch !== null) {
-          currentFluidSearch = JSON.parse(savedFluidSearch);
-        } else {
-          const defaultFluidSearch = (window as any).RUNTIME_CONFIG?.FLUID_SEARCH !== false;
-          currentFluidSearch = defaultFluidSearch;
-        }
-      }
-
-      // 如果读取的配置与当前状态不同，更新状态
-      if (currentFluidSearch !== useFluidSearch) {
-        setUseFluidSearch(currentFluidSearch);
-      }
-
-      if (currentFluidSearch) {
-        // 流式搜索：打开新的流式连接
-        const es = new EventSource(`/api/search/ws?q=${encodeURIComponent(trimmed)}`);
-        eventSourceRef.current = es;
-
-        es.onmessage = (event) => {
-          if (!event.data) return;
-          try {
-            const payload = JSON.parse(event.data);
-            if (currentQueryRef.current !== trimmed) return;
-            switch (payload.type) {
-              case 'start':
-                setTotalSources(payload.totalSources || 0);
-                setCompletedSources(0);
-                break;
-              case 'source_result': {
-                setCompletedSources((prev) => prev + 1);
-                if (Array.isArray(payload.results) && payload.results.length > 0) {
-                  // 缓冲新增结果，节流刷入，避免频繁重渲染导致闪烁
-                  const activeYearOrder = (viewMode === 'agg' ? (filterAgg.yearOrder) : (filterAll.yearOrder));
-                  const incoming: SearchResult[] =
-                    activeYearOrder === 'none'
-                      ? sortBatchForNoOrder(payload.results as SearchResult[])
-                      : (payload.results as SearchResult[]);
-                  pendingResultsRef.current.push(...incoming);
-                  if (!flushTimerRef.current) {
-                    flushTimerRef.current = window.setTimeout(() => {
-                      const toAppend = pendingResultsRef.current;
-                      pendingResultsRef.current = [];
-                      startTransition(() => {
-                        setSearchResults((prev) => prev.concat(toAppend));
-                      });
-                      flushTimerRef.current = null;
-                    }, 80);
-                  }
-                }
-                break;
-              }
-              case 'source_error':
-                setCompletedSources((prev) => prev + 1);
-                break;
-              case 'complete':
-                setCompletedSources(payload.completedSources || totalSources);
-                // 完成前确保将缓冲写入
-                if (pendingResultsRef.current.length > 0) {
-                  const toAppend = pendingResultsRef.current;
-                  pendingResultsRef.current = [];
-                  if (flushTimerRef.current) {
-                    clearTimeout(flushTimerRef.current);
-                    flushTimerRef.current = null;
-                  }
-                  startTransition(() => {
-                    setSearchResults((prev) => prev.concat(toAppend));
-                  });
-                }
-                setIsLoading(false);
-                try { es.close(); } catch { }
-                if (eventSourceRef.current === es) {
-                  eventSourceRef.current = null;
-                }
-                break;
-            }
-          } catch { }
-        };
-
-        es.onerror = () => {
-          setIsLoading(false);
-          // 错误时也清空缓冲
-          if (pendingResultsRef.current.length > 0) {
-            const toAppend = pendingResultsRef.current;
-            pendingResultsRef.current = [];
-            if (flushTimerRef.current) {
-              clearTimeout(flushTimerRef.current);
-              flushTimerRef.current = null;
-            }
-            startTransition(() => {
-              setSearchResults((prev) => prev.concat(toAppend));
-            });
+    const query = encodeURIComponent(activeQuery);
+    if (!fluid) {
+      const controller = new AbortController();
+      const { signal } = controller;
+      fetch(`/api/search?q=${query}`, { signal })
+        .then((response) => response.json())
+        .then((data) => {
+          if (!signal.aborted && Array.isArray(data.results)) {
+            setSearchResults(sortBatchForNoOrder(data.results));
+            setTotalSources(1);
+            setCompletedSources(1);
           }
-          try { es.close(); } catch { }
-          if (eventSourceRef.current === es) {
-            eventSourceRef.current = null;
-          }
-        };
-      } else {
-        // 传统搜索：使用普通接口
-        fetch(`/api/search?q=${encodeURIComponent(trimmed)}`)
-          .then(response => response.json())
-          .then(data => {
-            if (currentQueryRef.current !== trimmed) return;
-
-            if (data.results && Array.isArray(data.results)) {
-              const activeYearOrder = (viewMode === 'agg' ? (filterAgg.yearOrder) : (filterAll.yearOrder));
-              const results: SearchResult[] =
-                activeYearOrder === 'none'
-                  ? sortBatchForNoOrder(data.results as SearchResult[])
-                  : (data.results as SearchResult[]);
-
-              setSearchResults(results);
-              setTotalSources(1);
-              setCompletedSources(1);
-            }
-            setIsLoading(false);
-          })
-          .catch(() => {
-            setIsLoading(false);
-          });
-      }
-      setShowSuggestions(false);
-
-      // 保存到搜索历史 (事件监听会自动更新界面)
-      addSearchHistory(query);
-    } else {
-      setShowResults(false);
-      setShowSuggestions(false);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (!signal.aborted) setIsLoading(false);
+        });
+      return () => controller.abort();
     }
-  }, [searchParams]);
 
-  // 组件卸载时，关闭可能存在的连接
-  useEffect(() => {
-    return () => {
-      if (eventSourceRef.current) {
-        try { eventSourceRef.current.close(); } catch { }
-        eventSourceRef.current = null;
-      }
-      if (flushTimerRef.current) {
-        clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
-      }
-      pendingResultsRef.current = [];
+    // 每次请求独占连接、缓冲和定时器。切换关键词后丢弃旧批次。
+    const stream = new EventSource(`/api/search/ws?q=${query}`);
+    let closed = false;
+    let pending: SearchResult[] = [];
+    let timer: number | undefined;
+    const flush = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
+      if (closed || !pending.length) return;
+      const batch = pending;
+      pending = [];
+      startTransition(() => {
+        setSearchResults((prev) => prev.concat(batch));
+      });
     };
-  }, []);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      window.clearTimeout(timer);
+      pending = [];
+      stream.close();
+    };
+    const finish = () => {
+      if (closed) return;
+      flush();
+      close();
+      setIsLoading(false);
+    };
+    stream.onmessage = (event) => {
+      if (closed || !event.data) return;
+      let payload;
+      try {
+        payload = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      switch (payload?.type) {
+        case 'start':
+          setTotalSources(payload.totalSources || 0);
+          setCompletedSources(0);
+          break;
+        case 'source_result':
+          setCompletedSources((prev) => prev + 1);
+          if (Array.isArray(payload.results) && payload.results.length) {
+            pending.push(...sortBatchForNoOrder(payload.results));
+            if (timer === undefined) timer = window.setTimeout(flush, 80);
+          }
+          break;
+        case 'source_error':
+          setCompletedSources((prev) => prev + 1);
+          break;
+        case 'complete':
+          if (typeof payload.completedSources === 'number') {
+            setCompletedSources(payload.completedSources);
+          }
+          finish();
+          break;
+      }
+    };
+    stream.onerror = finish;
+    return close;
+  }, [activeQuery, retry]);
 
   // 输入框内容变化时触发，显示搜索建议
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -596,32 +518,22 @@ function SearchPageClient() {
     }
   };
 
-  // 搜索表单提交时触发，处理搜索逻辑
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = searchQuery.trim().replace(/\s+/g, ' ');
+  const submitSearch = (value: string) => {
+    const trimmed = value.trim().replace(/\s+/g, ' ');
     if (!trimmed) return;
-
-    // 回显搜索框
     setSearchQuery(trimmed);
-    setIsLoading(true);
-    setShowResults(true);
     setShowSuggestions(false);
-
-    router.push(`/search?q=${encodeURIComponent(trimmed)}`);
-    // 其余由 searchParams 变化的 effect 处理
+    if (trimmed === activeQuery) {
+      // 重试同一个关键词时 URL 不会改变。
+      setRetry((prev) => prev + 1);
+    } else {
+      router.push(`/search?q=${encodeURIComponent(trimmed)}`);
+    }
   };
 
-  const handleSuggestionSelect = (suggestion: string) => {
-    setSearchQuery(suggestion);
-    setShowSuggestions(false);
-
-    // 自动执行搜索
-    setIsLoading(true);
-    setShowResults(true);
-
-    router.push(`/search?q=${encodeURIComponent(suggestion)}`);
-    // 其余由 searchParams 变化的 effect 处理
+  const handleSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitSearch(searchQuery);
   };
 
   // 返回顶部功能
@@ -677,21 +589,9 @@ function SearchPageClient() {
               <SearchSuggestions
                 query={searchQuery}
                 isVisible={showSuggestions}
-                onSelect={handleSuggestionSelect}
+                onSelect={submitSearch}
                 onClose={() => setShowSuggestions(false)}
-                onEnterKey={() => {
-                  // 当用户按回车键时，使用搜索框的实际内容进行搜索
-                  const trimmed = searchQuery.trim().replace(/\s+/g, ' ');
-                  if (!trimmed) return;
-
-                  // 回显搜索框
-                  setSearchQuery(trimmed);
-                  setIsLoading(true);
-                  setShowResults(true);
-                  setShowSuggestions(false);
-
-                  router.push(`/search?q=${encodeURIComponent(trimmed)}`);
-                }}
+                onEnterKey={() => submitSearch(searchQuery)}
               />
             </div>
           </form>
@@ -791,8 +691,8 @@ function SearchPageClient() {
                               source_names={source_names}
                               douban_id={douban_id}
                               query={
-                                searchQuery.trim() !== title
-                                  ? searchQuery.trim()
+                                activeQuery !== title
+                                  ? activeQuery
                                   : ''
                               }
                               type={type}
@@ -821,8 +721,8 @@ function SearchPageClient() {
                             source_name={item.source_name}
                             douban_id={item.douban_id}
                             query={
-                              searchQuery.trim() !== item.title
-                                ? searchQuery.trim()
+                              activeQuery !== item.title
+                                ? activeQuery
                                 : ''
                             }
                             year={item.year}
@@ -856,12 +756,7 @@ function SearchPageClient() {
                 {searchHistory.map((item) => (
                   <div key={item} className='relative group'>
                     <button
-                      onClick={() => {
-                        setSearchQuery(item);
-                        router.push(
-                          `/search?q=${encodeURIComponent(item.trim())}`
-                        );
-                      }}
+                      onClick={() => submitSearch(item)}
                       className='px-4 py-2 bg-gray-500/10 hover:bg-gray-300 rounded-full text-sm text-gray-700 transition-colors duration-200 dark:bg-gray-700/50 dark:hover:bg-gray-600 dark:text-gray-300'
                     >
                       {item}
