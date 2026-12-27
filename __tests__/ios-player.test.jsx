@@ -17,7 +17,7 @@ const originalFetch = global.fetch;
 const originalColor = '#123456';
 const stream = 'https://example.test/episode.m3u8';
 const get = (selector) => player.querySelector(selector);
-let PlayPage, page, theme, player, video;
+let PlayPage, page, theme, player, video, mediaActions;
 
 beforeAll(() => {
   // The real Artplayer reads the user agent during module initialization.
@@ -67,6 +67,18 @@ beforeEach(async () => {
     ok: true,
     json: async () => ({ results: [source] }),
   });
+  navigator.audioSession = { type: 'ambient' };
+  mediaActions = new Map();
+  navigator.mediaSession = {
+    setActionHandler(action, handler) {
+      if (handler === null) mediaActions.delete(action);
+      else mediaActions.set(action, handler);
+    },
+  };
+  await mountPlayer();
+});
+
+async function mountPlayer() {
   await act(async () => {
     page = render(<PlayPage />);
   });
@@ -80,9 +92,13 @@ beforeEach(async () => {
   fireEvent.loadedMetadata(video);
   fireEvent.canPlay(video);
   act(() => jest.advanceTimersByTime(10));
-});
+}
 
 afterEach(() => {
+  delete navigator.audioSession;
+  delete navigator.mediaSession;
+  delete document.visibilityState;
+  delete document.hidden;
   theme.remove();
   jest.useRealTimers();
 });
@@ -166,4 +182,188 @@ it('keeps the top black through fullscreen transitions and restores the latest t
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(document.documentElement).not.toHaveClass('player-fullscreen');
   expectTheme('#0c111c');
+});
+
+function backgroundSetting() {
+  if (!player.classList.contains('art-setting-show')) {
+    fireEvent.click(get('.art-control-setting'));
+  }
+  return within(player).getByText('后台播放').closest('.art-setting-item');
+}
+
+async function toggleBackground() {
+  await act(async () => {
+    fireEvent.click(backgroundSetting());
+  });
+}
+
+function expectBackground(enabled) {
+  const row = backgroundSetting();
+  const hiddenIcon = enabled ? '.art-icon-switchOff' : '.art-icon-switchOn';
+  expect(row.querySelector(hiddenIcon)).toHaveStyle({ display: 'none' });
+  expect(navigator.audioSession.type).toBe(enabled ? 'playback' : 'ambient');
+  for (const action of ['play', 'pause']) {
+    expect(mediaActions.has(action)).toBe(enabled);
+  }
+}
+
+async function setVisibility(state) {
+  Object.defineProperties(document, {
+    visibilityState: { configurable: true, value: state },
+    hidden: { configurable: true, value: state === 'hidden' },
+  });
+  await act(async () => {
+    fireEvent(document, new Event('visibilitychange'));
+    jest.advanceTimersByTime(1500);
+  });
+}
+
+it('remembers background playback and releases system controls on disable or unmount', async () => {
+  expectBackground(false);
+  await toggleBackground();
+  expectBackground(true);
+  page.unmount();
+  expect(navigator.audioSession.type).toBe('ambient');
+  expect(mediaActions.has('play')).toBe(false);
+  expect(mediaActions.has('pause')).toBe(false);
+
+  // A fresh player must read the preference without another user gesture.
+  await mountPlayer();
+  expectBackground(true);
+  await toggleBackground();
+  expectBackground(false);
+  page.unmount();
+  await mountPlayer();
+  expectBackground(false);
+});
+
+it('lets system controls play and pause while hiding the page keeps playback running', async () => {
+  let paused = true;
+  Object.defineProperties(video, {
+    paused: { get: () => paused },
+    readyState: { value: HTMLMediaElement.HAVE_ENOUGH_DATA },
+  });
+  video.currentTime = 10;
+  video.play = jest.fn(async () => {
+    paused = false;
+    fireEvent.play(video);
+    fireEvent.playing(video);
+  });
+  video.pause = jest.fn(() => {
+    paused = true;
+    fireEvent.pause(video);
+  });
+  await toggleBackground();
+  await act(async () => {
+    await mediaActions.get('play')({ action: 'play' });
+  });
+  expect(video.play).toHaveBeenCalledTimes(1);
+  await setVisibility('hidden');
+  expect(video.pause).not.toHaveBeenCalled();
+  await act(async () => {
+    await mediaActions.get('pause')({ action: 'pause' });
+  });
+  expect(video.pause).toHaveBeenCalledTimes(1);
+  await setVisibility('visible');
+  expect(video.play).toHaveBeenCalledTimes(1);
+  expect(video.paused).toBe(true);
+});
+
+it('does not start paused media when enabling background playback or switching apps', async () => {
+  expect(video.paused).toBe(true);
+  // Observe all media elements, including any separate audio element.
+  HTMLMediaElement.prototype.play.mockClear();
+  await toggleBackground();
+  await setVisibility('hidden');
+  await setVisibility('visible');
+  expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+});
+
+it('reserves a non-rotated black edge in the iPhone Home Screen app', () => {
+  const { setThemeColor } = jest.requireActual('@/lib/player-screen');
+  Object.defineProperty(navigator, 'standalone', {
+    configurable: true,
+    value: true,
+  });
+  const rotate = get('.art-control-ios-manual-landscape');
+  try {
+    setThemeColor('light');
+    expectTheme('#000000');
+    fireEvent.click(rotate);
+    const edge = document.body.querySelector(':scope > .player-top-edge');
+    expect(edge).toHaveAttribute('aria-hidden', 'true');
+    const container = page.container.querySelector(
+      '.ios-manual-landscape-player'
+    );
+    for (const inset of [16, 59]) {
+      Object.defineProperty(edge, 'offsetHeight', {
+        configurable: true,
+        value: inset,
+      });
+      fireEvent(window, new Event('resize'));
+      expect(
+        parseFloat(container.style.top) - parseFloat(container.style.width) / 2
+      ).toBe(inset);
+      expect(
+        parseFloat(container.style.top) + parseFloat(container.style.width) / 2
+      ).toBe(window.innerHeight);
+    }
+    fireEvent.click(rotate);
+    expectTheme('#000000');
+    expect(edge.isConnected).toBe(false);
+    fireEvent.click(rotate);
+    page.unmount();
+    expect(document.querySelector('.player-top-edge')).toBeNull();
+  } finally {
+    delete navigator.standalone;
+  }
+});
+
+it('allows one WebKit resume on hiding, but respects a subsequent system pause', async () => {
+  let paused = false;
+  Object.defineProperty(video, 'paused', { get: () => paused });
+  video.play = jest.fn(async () => {
+    paused = false;
+    fireEvent.play(video);
+  });
+  video.pause = jest.fn(() => {
+    paused = true;
+    fireEvent.pause(video);
+  });
+  await toggleBackground();
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    value: true,
+  });
+  await act(async () => {
+    fireEvent(document, new Event('visibilitychange'));
+    paused = true;
+    fireEvent.pause(video);
+  });
+  expect(video.play).toHaveBeenCalledTimes(1);
+  await act(async () => mediaActions.get('pause')());
+  expect(video.paused).toBe(true);
+  expect(video.play).toHaveBeenCalledTimes(1);
+});
+
+it('never wakes playback if the sleep deadline falls during the app switch', async () => {
+  let paused = false;
+  Object.defineProperty(video, 'paused', { get: () => paused });
+  video.play = jest.fn();
+  video.pause = jest.fn(() => {
+    paused = true;
+    fireEvent.pause(video);
+  });
+  await toggleBackground();
+  await act(async () => fireEvent.click(within(player).getByText('定时关闭')));
+  await act(async () => fireEvent.click(within(player).getByText('15 分钟')));
+  act(() => jest.advanceTimersByTime(15 * 60000 - 100));
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    value: true,
+  });
+  fireEvent(document, new Event('visibilitychange'));
+  act(() => jest.advanceTimersByTime(100));
+  expect(video.paused).toBe(true);
+  expect(video.play).not.toHaveBeenCalled();
 });

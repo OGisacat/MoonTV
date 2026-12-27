@@ -182,14 +182,20 @@ html.player-fullscreen body {
   color-scheme: dark !important;
 }
 
-html.player-fullscreen body::after {
-  content: '';
+html.player-fullscreen .player-top-edge {
   position: fixed;
   inset: 0 0 auto;
   height: env(safe-area-inset-top, 0px);
   background: #000;
   pointer-events: none;
   z-index: 2147483647;
+}
+
+/* Standalone WebKit may reserve the status bar outside the CSS viewport.
+   Give it a solid, full-width edge to sample even when the inset is zero. */
+html.ios-manual-landscape-page .player-top-edge {
+  min-height: 16px;
+  pointer-events: auto;
 }
 
 html.player-fullscreen .mobile-header {
@@ -224,4 +230,18 @@ body.ios-manual-landscape-page::before {
   transform: translate(-50%, -50%) rotate(90deg) !important;
   transform-origin: center center !important;
   z-index: 2147483647 !important;
+}
+
+/* Keep both settings levels reachable in the compact inline player. */
+html .art-video-player .art-settings {
+  max-height: min(
+    var(--art-settings-max-height),
+    calc(100% - var(--art-control-height) - 8px)
+  );
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.art-video-player .art-settings .art-setting-panel {
+  flex-shrink: 0;
 }

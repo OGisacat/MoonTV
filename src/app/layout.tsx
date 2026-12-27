@@ -17,21 +17,25 @@ export const dynamic = 'force-dynamic';
 // 动态生成 metadata，支持配置更新后的标题变化
 export async function generateMetadata(): Promise<Metadata> {
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
-  const config = await getConfig();
-  let siteName = process.env.NEXT_PUBLIC_SITE_NAME || 'MoonTV';
-  if (storageType !== 'localstorage') {
-    siteName = config.SiteConfig.SiteName;
-  }
+  const siteName =
+    storageType === 'localstorage'
+      ? process.env.NEXT_PUBLIC_SITE_NAME || 'MoonTV'
+      : (await getConfig()).SiteConfig.SiteName;
 
   return {
     title: siteName,
     description: '影视聚合',
     manifest: '/manifest.json',
+    // iOS reads the status bar style from the page on Home Screen launch.
+    appleWebApp: { capable: true, statusBarStyle: 'black', title: siteName },
   };
 }
 
 export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
   viewportFit: 'cover',
+  themeColor: '#000000',
 };
 
 export default async function RootLayout({
@@ -97,10 +101,6 @@ export default async function RootLayout({
   return (
     <html lang='zh-CN' suppressHydrationWarning>
       <head>
-        <meta
-          name='viewport'
-          content='width=device-width, initial-scale=1.0, viewport-fit=cover'
-        />
         <link rel='apple-touch-icon' href='/icons/icon-192x192.png' />
         {/* 将配置序列化后直接写入脚本，浏览器端可通过 window.RUNTIME_CONFIG 获取 */}
         {/* eslint-disable-next-line @next/next/no-sync-scripts */}

@@ -257,3 +257,215 @@ it('collapses and reopens the desktop episode panel and toggles the favorite', a
   expect(saved()).toEqual({});
   expect(favorite).toHaveAttribute('aria-pressed', 'false');
 });
+
+const timerOptions = [
+  '不限时',
+  '播完本集',
+  '15 分钟',
+  '30 分钟',
+  '60 分钟',
+  '90 分钟',
+];
+const minute = 60_000;
+const advance = (ms) =>
+  act(async () => {
+    jest.advanceTimersByTime(ms);
+  });
+const activeMenu = () =>
+  player().template.$setting.querySelector('.art-setting-panel.art-current');
+const settingItem = (label) => {
+  const item = Array.from(
+    activeMenu().querySelectorAll('.art-setting-item-left-text')
+  ).find((el) => el.textContent === label);
+  expect(item).toBeInTheDocument();
+  return item.closest('.art-setting-item');
+};
+const openSettings = async () => {
+  if (!player().setting.show) await click(player().controls.setting);
+};
+const selectTimer = async (label) => {
+  await openSettings();
+  await click(settingItem('定时关闭'));
+  await click(settingItem(label));
+};
+const checkTimer = async (label) => {
+  await openSettings();
+  expect(settingItem('定时关闭')).toHaveTextContent(label);
+  await click(settingItem('定时关闭'));
+  expect(settingItem(label)).toHaveClass('art-current');
+  await click(activeMenu().querySelector('.art-setting-item-back'));
+};
+
+// jsdom has no decoder. Couple the media operations to the native paused state
+// while Artplayer and its control/selection event handling run unchanged.
+function playingVideo() {
+  const media = video();
+  let paused = false;
+  media.currentTime = 10;
+  jest
+    .spyOn(media, 'readyState', 'get')
+    .mockReturnValue(HTMLMediaElement.HAVE_ENOUGH_DATA);
+  jest.spyOn(media, 'paused', 'get').mockImplementation(() => paused);
+  media.pause.mockClear().mockImplementation(() => {
+    if (paused) return;
+    paused = true;
+    fireEvent.pause(media);
+  });
+  media.play.mockClear().mockImplementation(async () => {
+    if (!paused) return;
+    paused = false;
+    fireEvent.play(media);
+    fireEvent.playing(media);
+  });
+  fireEvent.play(media);
+  fireEvent.playing(media);
+  return media;
+}
+
+it('opens each timer option via the active Artplayer panel and returns to settings', async () => {
+  player().template.$player.style.height = '220px';
+  await checkTimer('不限时');
+  await click(settingItem('定时关闭'));
+  expect(
+    Array.from(
+      activeMenu().querySelectorAll('.art-setting-item-left-text'),
+      (item) => item.textContent
+    )
+  ).toEqual(timerOptions);
+  await click(activeMenu().querySelector('.art-setting-item-back'));
+  for (const option of timerOptions.slice(1)) {
+    await selectTimer(option);
+    await checkTimer(option);
+  }
+  await selectTimer('不限时');
+  await checkTimer('不限时');
+});
+
+it('pauses at the original deadline even after switching episodes, then clears the timer', async () => {
+  await selectTimer('15 分钟');
+  const deadline = Date.now() + 15 * minute;
+  await advance(5 * minute);
+  expect(settingItem('定时关闭')).toHaveTextContent('剩余 10 分钟');
+  await click(screen.getByLabelText('播放下一集'));
+  await ready();
+  const media = playingVideo();
+  expect(media.hls.loadSource).toHaveBeenCalledWith(source('A').episodes[1]);
+  await advance(deadline - Date.now() - 1);
+  expect(media.pause).not.toHaveBeenCalled();
+  await advance(1);
+  expect(media.pause).toHaveBeenCalledTimes(1);
+  expect(media.paused).toBe(true);
+  await checkTimer('不限时');
+});
+
+it('cancels an armed timer and restores normal autoplay', async () => {
+  const media = playingVideo();
+  await selectTimer('30 分钟');
+  await advance(minute);
+  await selectTimer('不限时');
+  await advance(30 * minute);
+  expect(media.pause).not.toHaveBeenCalled();
+  fireEvent.ended(media);
+  await advance(1100);
+  await ready();
+  expect(video().hls.loadSource).toHaveBeenCalledWith(source('A').episodes[1]);
+});
+
+it('cancels an already queued next episode if the timer expires before autoplay', async () => {
+  const media = playingVideo();
+  await selectTimer('15 分钟');
+  await advance(15 * minute - 500);
+  fireEvent.ended(media);
+  await advance(2000);
+  await advance(50);
+  expect(media.paused).toBe(true);
+  expect(media.querySelector('source').src).toBe(source('A').episodes[0]);
+  await checkTimer('不限时');
+});
+
+it('stops after this episode once and does not autoplay on the ended event', async () => {
+  const media = playingVideo();
+  await selectTimer('播完本集');
+  media.currentTime = 600;
+  fireEvent.ended(media);
+  expect(media.paused).toBe(true);
+  expect(media.autoplay).toBe(false);
+  await advance(1500);
+  await advance(50);
+  expect(media.querySelector('source').src).toBe(source('A').episodes[0]);
+  await checkTimer('不限时');
+
+  // A manual replay must not remain stuck in the one-shot sleep state.
+  media.currentTime = 0;
+  await act(async () => {
+    await player().play();
+  });
+  expect(media.paused).toBe(false);
+  media.currentTime = 600;
+  fireEvent.ended(media);
+  await advance(1100);
+  await ready();
+  expect(video().hls.loadSource).toHaveBeenCalledWith(source('A').episodes[1]);
+});
+
+it('honors stop-after-episode at a configured outro and ignores further time updates', async () => {
+  const media = playingVideo();
+  await openSettings();
+  media.currentTime = 570;
+  await click(settingItem('设置片尾'));
+  await click(settingItem('跳过片头片尾'));
+  await selectTimer('播完本集');
+  media.currentTime = 571;
+  fireEvent.timeUpdate(media);
+  expect(media.paused).toBe(true);
+  await advance(1600);
+  fireEvent.timeUpdate(media);
+  await advance(1600);
+  expect(media.querySelector('source').src).toBe(source('A').episodes[0]);
+  await checkTimer('不限时');
+});
+
+async function visibility(state) {
+  jest.spyOn(document, 'visibilityState', 'get').mockReturnValue(state);
+  jest.spyOn(document, 'hidden', 'get').mockReturnValue(state === 'hidden');
+  await act(async () => {
+    fireEvent(document, new Event('visibilitychange'));
+  });
+}
+
+it('pauses a hidden tab by default except during picture-in-picture or casting', async () => {
+  const media = playingVideo();
+  document.pictureInPictureElement = media;
+  try {
+    await visibility('hidden');
+    expect(media.pause).not.toHaveBeenCalled();
+    await visibility('visible');
+  } finally {
+    delete document.pictureInPictureElement;
+  }
+  media.remote = { state: 'connected' };
+  await visibility('hidden');
+  expect(media.pause).not.toHaveBeenCalled();
+  await visibility('visible');
+  media.remote.state = 'disconnected';
+  await visibility('hidden');
+  expect(media.paused).toBe(true);
+  await visibility('visible');
+  expect(media.play).not.toHaveBeenCalled();
+});
+
+it('enforces a background deadline when a suspended tab resumes with delayed timers', async () => {
+  const media = playingVideo();
+  await openSettings();
+  await click(settingItem('后台播放'));
+  await selectTimer('15 分钟');
+  await visibility('hidden');
+  expect(media.paused).toBe(false);
+  // Move the wall clock without running the scheduled callbacks.
+  jest.setSystemTime(Date.now() + 16 * minute);
+  await visibility('visible');
+  expect(media.paused).toBe(true);
+  await checkTimer('不限时');
+  await advance(15 * minute);
+  expect(media.pause).toHaveBeenCalledTimes(1);
+});
