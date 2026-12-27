@@ -146,6 +146,86 @@ it('blocks double tap seeking while locked and resumes it after unlocking', () =
   expect(video.play).not.toHaveBeenCalled();
 });
 
+function progressBar() {
+  const track = get('.art-progress');
+  Object.defineProperty(track, 'clientWidth', { value: 400 });
+  track.getBoundingClientRect = () => ({
+    left: 20,
+    top: 40,
+    width: 400,
+    height: 800,
+  });
+  video.currentTime = 90;
+  return get('.art-control-progress-inner');
+}
+
+function touch(clientX, clientY = 50, identifier = 1) {
+  return { clientX, clientY, pageX: clientX, pageY: clientY, identifier };
+}
+
+it('ignores progress taps, small slips and swipes across the bar', () => {
+  const bar = progressBar();
+  for (const moves of [[], [touch(307)], [touch(302, 80), touch(380, 90)]]) {
+    fireEvent.touchStart(bar, { touches: [touch(300)] });
+    expect(video.currentTime).toBe(90);
+    for (const point of moves) fireEvent.touchMove(bar, { touches: [point] });
+    fireEvent.touchEnd(bar);
+    expect(video.currentTime).toBe(90);
+  }
+});
+
+it('previews a drag and seeks only once on release, even across time updates', async () => {
+  const bar = progressBar();
+  const seek = jest.spyOn(video, 'currentTime', 'set');
+  fireEvent.touchStart(bar, { touches: [touch(120)] });
+  fireEvent.touchMove(bar, { touches: [touch(220)] });
+  fireEvent.touchMove(bar, { touches: [touch(320)] });
+  await act(async () => fireEvent.timeUpdate(video));
+  expect(get('.art-progress-played').style.width).toBe('75%');
+  expect(seek).not.toHaveBeenCalled();
+  fireEvent.touchEnd(bar);
+  expect(seek).toHaveBeenCalledTimes(1);
+  expect(video.currentTime).toBe(450);
+});
+
+it('uses the rotated progress bounds, including the top inset, in manual landscape', () => {
+  fireEvent.click(get('.art-control-ios-manual-landscape'));
+  const bar = progressBar();
+  fireEvent.touchStart(bar, { touches: [touch(30, 600)] });
+  fireEvent.touchMove(bar, { touches: [touch(60, 602)] });
+  fireEvent.touchEnd(bar);
+  expect(video.currentTime).toBe(90);
+  fireEvent.touchStart(bar, { touches: [touch(30, 600)] });
+  fireEvent.touchMove(bar, { touches: [touch(30, 240)] });
+  fireEvent.touchEnd(bar);
+  expect(video.currentTime).toBe(150);
+});
+
+it('discards cancelled, multi-touch, hidden and locked progress gestures', () => {
+  const bar = progressBar();
+  function drag() {
+    fireEvent.touchStart(bar, { touches: [touch(60)] });
+    fireEvent.touchMove(bar, { touches: [touch(200)] });
+  }
+  drag();
+  fireEvent.touchCancel(bar);
+  expect(get('.art-progress-played').style.width).toBe('15%');
+  drag();
+  fireEvent.touchStart(video, { touches: [touch(200), touch(250, 80, 2)] });
+  fireEvent.touchEnd(video, { touches: [touch(200)] });
+  fireEvent.touchEnd(bar);
+  expect(video.currentTime).toBe(90);
+  fireEvent.click(video);
+  expect(player).not.toHaveClass('art-control-show');
+  drag();
+  fireEvent.touchEnd(bar);
+  expect(video.currentTime).toBe(90);
+  fireEvent.click(get('.art-layer-lock'));
+  drag();
+  fireEvent.touchEnd(bar);
+  expect(video.currentTime).toBe(90);
+});
+
 it('explains unavailable ad filtering for native HLS without resetting playback', async () => {
   video.currentTime = 80;
   const preference = localStorage.getItem('enable_blockad');
