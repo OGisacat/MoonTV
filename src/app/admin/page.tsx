@@ -107,7 +107,7 @@ const AlertModal = ({
   title,
   message,
   timer,
-  showConfirm = false
+  showConfirm = !timer
 }: AlertModalProps) => {
   const [isVisible, setIsVisible] = useState(false);
 
@@ -115,9 +115,8 @@ const AlertModal = ({
     if (isOpen) {
       setIsVisible(true);
       if (timer) {
-        setTimeout(() => {
-          onClose();
-        }, timer);
+        const timeout = setTimeout(onClose, timer);
+        return () => clearTimeout(timeout);
       }
     } else {
       setIsVisible(false);
@@ -2452,7 +2451,20 @@ const VideoSourceConfig = ({
       return;
     }
 
-    const keys = Array.from(selectedSources);
+    const keys = action === 'batch_delete'
+      ? sources
+          .filter((source) => selectedSources.has(source.key) && source.from !== 'config')
+          .map((source) => source.key)
+      : Array.from(selectedSources);
+    const skipped = selectedSources.size - keys.length;
+    if (!keys.length) {
+      showAlert({
+        type: 'warning',
+        title: '没有可删除的视频源',
+        message: '配置文件中的视频源不能直接删除，可以选择批量禁用。',
+      });
+      return;
+    }
     let confirmMessage = '';
     let actionName = '';
 
@@ -2466,7 +2478,7 @@ const VideoSourceConfig = ({
         actionName = '批量禁用';
         break;
       case 'batch_delete':
-        confirmMessage = `确定要删除选中的 ${keys.length} 个视频源吗？此操作不可恢复！`;
+        confirmMessage = `确定删除 ${keys.length} 个自定义视频源吗？${skipped ? `将跳过 ${skipped} 个配置文件中的视频源。` : ''}此操作不可恢复！`;
         actionName = '批量删除';
         break;
     }
@@ -2662,6 +2674,7 @@ const VideoSourceConfig = ({
             </tr>
           </thead>
           <DndContext
+            accessibility={{ container: typeof document !== 'undefined' ? document.body : undefined }}
             sensors={sensors}
             collisionDetection={closestCenter}
             onDragEnd={handleDragEnd}
@@ -3097,6 +3110,7 @@ const CategoryConfig = ({
             </tr>
           </thead>
           <DndContext
+            accessibility={{ container: typeof document !== 'undefined' ? document.body : undefined }}
             sensors={sensors}
             collisionDetection={closestCenter}
             onDragEnd={handleDragEnd}
@@ -4477,6 +4491,7 @@ const LiveSourceConfig = ({
             </tr>
           </thead>
           <DndContext
+            accessibility={{ container: typeof document !== 'undefined' ? document.body : undefined }}
             sensors={sensors}
             collisionDetection={closestCenter}
             onDragEnd={handleDragEnd}
@@ -4555,16 +4570,16 @@ function AdminPageClient() {
       const response = await fetch(`/api/admin/config`);
 
       if (!response.ok) {
-        const data = (await response.json()) as any;
-        throw new Error(`获取配置失败: ${data.error}`);
+        const data = await response.json().catch(() => ({}));
+        throw new Error(`获取配置失败，${data.error || response.status}`);
       }
 
       const data = (await response.json()) as AdminConfigResult;
       setConfig(data.Config);
       setRole(data.Role);
+      setError(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '获取配置失败';
-      showError(msg, showAlert);
       setError(msg);
     } finally {
       if (showLoading) {
@@ -4631,8 +4646,17 @@ function AdminPageClient() {
   }
 
   if (error) {
-    // 错误已通过弹窗展示，此处直接返回空
-    return null;
+    return (
+      <PageLayout activePath='/admin'>
+        <div role='alert' className='p-8 space-y-4 text-center'>
+          <h1 className='text-xl font-bold'>管理员设置</h1>
+          <p className='text-red-600 dark:text-red-400'>{error}</p>
+          <button type='button' className={buttonStyles.primary} onClick={() => fetchConfig(true)}>
+            重试
+          </button>
+        </div>
+      </PageLayout>
+    );
   }
 
   return (
