@@ -72,22 +72,8 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   const [videoInfoMap, setVideoInfoMap] = useState<Map<string, VideoInfo>>(
     new Map()
   );
-  const [attemptedSources, setAttemptedSources] = useState<Set<string>>(
-    new Set()
-  );
-
-  // 使用 ref 来避免闭包问题
+  // 测速开始时同步登记，避免重复渲染和快速切换标签时重复发起请求。
   const attemptedSourcesRef = useRef<Set<string>>(new Set());
-  const videoInfoMapRef = useRef<Map<string, VideoInfo>>(new Map());
-
-  // 同步状态到 ref
-  useEffect(() => {
-    attemptedSourcesRef.current = attemptedSources;
-  }, [attemptedSources]);
-
-  useEffect(() => {
-    videoInfoMapRef.current = videoInfoMap;
-  }, [videoInfoMap]);
 
   // 主要的 tab 状态：'episodes' 或 'sources'
   // 当只有一集时默认展示 "换源"，并隐藏 "选集" 标签
@@ -120,7 +106,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     return currentPage;
   }, [currentPage, descending, pageCount]);
 
-  // 获取视频信息的函数 - 移除 attemptedSources 依赖避免不必要的重新创建
+  // 测速时与播放器优选逻辑一致，优先用第二集，单集视频使用第一集。
   const getVideoInfo = useCallback(async (source: SearchResult) => {
     const sourceKey = `${source.source}-${source.id}`;
 
@@ -129,7 +115,6 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
       return;
     }
 
-    // 获取第一集的URL
     if (!source.episodes || source.episodes.length === 0) {
       return;
     }
@@ -137,7 +122,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
       source.episodes.length > 1 ? source.episodes[1] : source.episodes[0];
 
     // 标记为已尝试
-    setAttemptedSources((prev) => new Set(prev).add(sourceKey));
+    attemptedSourcesRef.current.add(sourceKey);
 
     try {
       const info = await getVideoResolutionFromM3u8(episodeUrl);
@@ -167,16 +152,6 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
         return newMap;
       });
 
-      setAttemptedSources((prev) => {
-        const newSet = new Set(prev);
-        precomputedVideoInfo.forEach((info, key) => {
-          if (!info.hasError) {
-            newSet.add(key);
-          }
-        });
-        return newSet;
-      });
-
       // 同步更新 ref，确保 getVideoInfo 能立即看到更新
       precomputedVideoInfo.forEach((info, key) => {
         if (!info.hasError) {
@@ -201,8 +176,9 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     return true;
   });
 
-  // 当切换到换源tab并且有源数据时，异步获取视频信息 - 移除 attemptedSources 依赖避免循环触发
+  // 离开换源标签后，正在进行的测速可完成，其余批次留到下次打开。
   useEffect(() => {
+    let cancelled = false;
     const fetchVideoInfosInBatches = async () => {
       if (
         !optimizationEnabled || // 若关闭测速则直接退出
@@ -219,16 +195,19 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
 
       if (pendingSources.length === 0) return;
 
-      const batchSize = Math.ceil(pendingSources.length / 2);
+      const batchSize = Math.min(4, Math.ceil(pendingSources.length / 2));
 
       for (let start = 0; start < pendingSources.length; start += batchSize) {
+        if (cancelled) return;
         const batch = pendingSources.slice(start, start + batchSize);
         await Promise.all(batch.map(getVideoInfo));
       }
     };
 
     fetchVideoInfosInBatches();
-    // 依赖项保持与之前一致
+    return () => {
+      cancelled = true;
+    };
   }, [activeTab, availableSources, getVideoInfo, optimizationEnabled]);
 
   // 升序分页标签
@@ -361,7 +340,9 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
       {/* 主要的 Tab 切换 - 无缝融入设计 */}
       <div className='flex mb-1 -mx-6 flex-shrink-0'>
         {totalEpisodes > 1 && (
-          <div
+          <button
+            type='button'
+            aria-pressed={activeTab === 'episodes'}
             onClick={() => setSelectedTab('episodes')}
             className={`flex-1 py-3 px-6 text-center cursor-pointer transition-all duration-200 font-medium
               ${activeTab === 'episodes'
@@ -371,9 +352,11 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
             `.trim()}
           >
             选集
-          </div>
+          </button>
         )}
-        <div
+        <button
+          type='button'
+          aria-pressed={activeTab === 'sources'}
           onClick={handleSourceTabClick}
           className={`flex-1 py-3 px-6 text-center cursor-pointer transition-all duration-200 font-medium
             ${activeTab === 'sources'
@@ -383,7 +366,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
           `.trim()}
         >
           换源
-        </div>
+        </button>
       </div>
 
       {/* 选集 Tab 内容 */}
@@ -545,6 +528,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
             availableSources.length > 0 && (
               <div className='flex-1 overflow-y-auto space-y-2 pb-20'>
                 {availableSources
+                  .slice()
                   .sort((a, b) => {
                     const aIsCurrent =
                       a.source?.toString() === currentSource?.toString() &&
@@ -561,12 +545,13 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                       source.source?.toString() === currentSource?.toString() &&
                       source.id?.toString() === currentId?.toString();
                     return (
-                      <div
+                      <button
                         key={`${source.source}-${source.id}`}
-                        onClick={() =>
-                          !isCurrentSource && handleSourceClick(source)
-                        }
-                        className={`flex items-start gap-3 px-2 py-3 rounded-lg transition-all select-none duration-200 relative
+                        type='button'
+                        disabled={isCurrentSource}
+                        aria-label={`${isCurrentSource ? '当前播放源' : '切换到'} ${source.source_name}`}
+                        onClick={() => handleSourceClick(source)}
+                        className={`flex w-full text-left items-start gap-3 px-2 py-3 rounded-lg transition-all select-none duration-200 relative
                       ${isCurrentSource
                             ? 'bg-green-500/10 dark:bg-green-500/20 border-green-500/30 border'
                             : 'hover:bg-gray-200/50 dark:hover:bg-white/10 hover:scale-[1.02] cursor-pointer'
@@ -682,11 +667,12 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                             })()}
                           </div>
                         </div>
-                      </div>
+                      </button>
                     );
                   })}
                 <div className='flex-shrink-0 mt-auto pt-2 border-t border-gray-400 dark:border-gray-700'>
                   <button
+                    disabled={!videoTitle}
                     onClick={() => {
                       if (videoTitle) {
                         router.push(

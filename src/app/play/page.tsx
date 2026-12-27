@@ -28,9 +28,11 @@ import {
   resolvePosition,
   updatedWatched,
 } from '@/lib/playback-history';
+import { bindPlayerScreen, shouldIgnorePlayerShortcut } from '@/lib/player-screen';
 import type { SearchResult, SkipConfig } from '@/lib/types';
 import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
 
+import { goBackOrHome } from '@/components/BackButton';
 import EpisodeSelector from '@/components/EpisodeSelector';
 import PageLayout from '@/components/PageLayout';
 
@@ -59,6 +61,27 @@ function isIOSMobileDevice(): boolean {
   );
 }
 
+function formatTime(seconds: number): string {
+  const total = Math.round(Math.abs(seconds));
+  const hours = Math.floor(total / 3600);
+  const parts = [Math.floor(total / 60) % 60, total % 60];
+  if (hours) parts.unshift(hours);
+  return parts.map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+// Artplayer 5.2 rounds labels to one decimal place in both menus.
+function showExactPlaybackRates(art: Artplayer) {
+  for (const rate of Artplayer.PLAYBACK_RATE) {
+    if (Number(rate.toFixed(1)) === rate) continue;
+    const option = art.setting?.find(`playback-rate-${rate}`);
+    if (option) option.html = String(rate);
+    const label = art.template?.$player.querySelector(
+      `.art-contextmenu-playbackRate [data-value="${rate}"]`
+    );
+    if (label) label.textContent = String(rate);
+  }
+}
+
 function PlayPageClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -78,15 +101,11 @@ function PlayPageClient() {
   const [favorited, setFavorited] = useState(false);
 
   // 跳过片头片尾配置
-  const [skipConfig, setSkipConfig] = useState<SkipConfig>({
+  const skipConfigRef = useRef<SkipConfig>({
     enable: false,
     intro_time: 0,
     outro_time: 0,
   });
-  const skipConfigRef = useRef(skipConfig);
-  useEffect(() => {
-    skipConfigRef.current = skipConfig;
-  }, [skipConfig]);
 
   // 跳过检查的时间间隔控制
   const lastSkipCheckRef = useRef(0);
@@ -212,8 +231,7 @@ function PlayPageClient() {
   const artPlayerRef = useRef<any>(null);
   const artRef = useRef<HTMLDivElement | null>(null);
   const mobileTapTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const manualLandscapeCleanupRef = useRef<(() => void) | null>(null);
-  const manualLandscapeHideTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const screenRef = useRef<ReturnType<typeof bindPlayerScreen> | null>(null);
 
   // Wake Lock 相关
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
@@ -522,129 +540,12 @@ function PlayPageClient() {
     }
   };
 
-  const setIOSManualLandscape = (enabled: boolean) => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') {
-      return;
-    }
-
-    // 卸载时容器可能已经移除，仍需清理全局样式、监听器和计时器。
-    const player = artRef.current;
-
-    manualLandscapeCleanupRef.current?.();
-    manualLandscapeCleanupRef.current = null;
-
-    if (manualLandscapeHideTimerRef.current) {
-      clearTimeout(manualLandscapeHideTimerRef.current);
-      manualLandscapeHideTimerRef.current = null;
-    }
-
-    const html = document.documentElement;
-    const body = document.body;
-    const themeSelector = 'meta[data-ios-manual-landscape-theme-color]';
-
-    if (!enabled) {
-      player?.classList.remove('ios-manual-landscape-player');
-      html.classList.remove('ios-manual-landscape-page');
-      body.classList.remove('ios-manual-landscape-page');
-
-      for (const property of ['top', 'left', 'width', 'height']) {
-        player?.style.removeProperty(property);
-      }
-
-      document.querySelector(themeSelector)?.remove();
-
-      if (artPlayerRef.current) {
-        // ArtPlayer uses isRotate to map mobile progress dragging to the
-        // vertical touch axis after a 90-degree rotation.
-        artPlayerRef.current.isRotate = false;
-      }
-
-      requestAnimationFrame(() => {
-        try {
-          artPlayerRef.current?.emit('resize');
-        } catch {
-          // ignore
-        }
-      });
-      return;
-    }
-
-    if (!player) return;
-    player.classList.add('ios-manual-landscape-player');
-    html.classList.add('ios-manual-landscape-page');
-    body.classList.add('ios-manual-landscape-page');
-
-    if (artPlayerRef.current) {
-      artPlayerRef.current.isRotate = true;
-    }
-
-    let themeMeta = document.querySelector(
-      themeSelector
-    ) as HTMLMetaElement | null;
-    if (!themeMeta) {
-      themeMeta = document.createElement('meta');
-      themeMeta.name = 'theme-color';
-      themeMeta.dataset.iosManualLandscapeThemeColor = 'true';
-      document.head.appendChild(themeMeta);
-    }
-    themeMeta.content = '#000000';
-
-    const updateLayout = () => {
-      const viewport = window.visualViewport;
-      const visibleWidth = viewport?.width ?? window.innerWidth;
-      const visibleHeight = viewport?.height ?? window.innerHeight;
-      const offsetLeft = viewport?.offsetLeft ?? 0;
-      const offsetTop = viewport?.offsetTop ?? 0;
-
-      player.style.left = `${offsetLeft + visibleWidth / 2}px`;
-      player.style.top = `${offsetTop + visibleHeight / 2}px`;
-      player.style.width = `${visibleHeight}px`;
-      player.style.height = `${visibleWidth}px`;
-
-      try {
-        artPlayerRef.current?.emit('resize');
-      } catch {
-        // ignore
-      }
-    };
-
-    updateLayout();
-
-    const visualViewport = window.visualViewport;
-    visualViewport?.addEventListener('resize', updateLayout);
-    visualViewport?.addEventListener('scroll', updateLayout);
-    window.addEventListener('resize', updateLayout);
-
-    manualLandscapeCleanupRef.current = () => {
-      visualViewport?.removeEventListener('resize', updateLayout);
-      visualViewport?.removeEventListener('scroll', updateLayout);
-      window.removeEventListener('resize', updateLayout);
-    };
-
-    // Hide controls after entering manual landscape; tapping the video brings
-    // them back normally.
-    manualLandscapeHideTimerRef.current = setTimeout(() => {
-      try {
-        if (
-          artRef.current?.classList.contains(
-            'ios-manual-landscape-player'
-          ) &&
-          artPlayerRef.current &&
-          !artPlayerRef.current.paused
-        ) {
-          artPlayerRef.current.controls.show = false;
-        }
-      } catch {
-        // ignore
-      }
-    }, 1400);
-  };
-
   // 清理播放器资源的统一函数
   const cleanupPlayer = () => {
     cancelAutoNext();
     canSaveRef.current = false;
-    setIOSManualLandscape(false);
+    screenRef.current?.destroy();
+    screenRef.current = null;
 
     if (mobileTapTimerRef.current) {
       clearTimeout(mobileTapTimerRef.current);
@@ -690,106 +591,44 @@ function PlayPageClient() {
   }
 
   // 跳过片头片尾配置相关函数
-  const handleSkipConfigChange = async (newConfig: {
-    enable: boolean;
-    intro_time: number;
-    outro_time: number;
-  }) => {
-    if (!currentSourceRef.current || !currentIdRef.current) return;
+  const handleSkipConfigChange = async (config: SkipConfig) => {
+    const source = currentSourceRef.current;
+    const id = currentIdRef.current;
+    if (!source || !id) return;
 
+    skipConfigRef.current = config;
     try {
-      setSkipConfig(newConfig);
-      if (!newConfig.enable && !newConfig.intro_time && !newConfig.outro_time) {
-        await deleteSkipConfig(currentSourceRef.current, currentIdRef.current);
-        artPlayerRef.current.setting.update({
-          name: '跳过片头片尾',
-          html: '跳过片头片尾',
-          switch: skipConfigRef.current.enable,
-          onSwitch: function (item: any) {
-            const newConfig = {
-              ...skipConfigRef.current,
-              enable: !item.switch,
-            };
-            handleSkipConfigChange(newConfig);
-            return !item.switch;
-          },
-        });
-        artPlayerRef.current.setting.update({
-          name: '设置片头',
-          html: '设置片头',
-          icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="5" cy="12" r="2" fill="#ffffff"/><path d="M9 12L17 12" stroke="#ffffff" stroke-width="2"/><path d="M17 6L17 18" stroke="#ffffff" stroke-width="2"/></svg>',
-          tooltip:
-            skipConfigRef.current.intro_time === 0
-              ? '设置片头时间'
-              : `${formatTime(skipConfigRef.current.intro_time)}`,
-          onClick: function () {
-            const currentTime = artPlayerRef.current?.currentTime || 0;
-            if (currentTime > 0) {
-              const newConfig = {
-                ...skipConfigRef.current,
-                intro_time: currentTime,
-              };
-              handleSkipConfigChange(newConfig);
-              return `${formatTime(currentTime)}`;
-            }
-          },
-        });
-        artPlayerRef.current.setting.update({
-          name: '设置片尾',
-          html: '设置片尾',
-          icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7 6L7 18" stroke="#ffffff" stroke-width="2"/><path d="M7 12L15 12" stroke="#ffffff" stroke-width="2"/><circle cx="19" cy="12" r="2" fill="#ffffff"/></svg>',
-          tooltip:
-            skipConfigRef.current.outro_time >= 0
-              ? '设置片尾时间'
-              : `-${formatTime(-skipConfigRef.current.outro_time)}`,
-          onClick: function () {
-            const outroTime =
-              -(
-                artPlayerRef.current?.duration -
-                artPlayerRef.current?.currentTime
-              ) || 0;
-            if (outroTime < 0) {
-              const newConfig = {
-                ...skipConfigRef.current,
-                outro_time: outroTime,
-              };
-              handleSkipConfigChange(newConfig);
-              return `-${formatTime(-outroTime)}`;
-            }
-          },
-        });
+      if (!config.enable && !config.intro_time && !config.outro_time) {
+        await deleteSkipConfig(source, id);
       } else {
-        await saveSkipConfig(
-          currentSourceRef.current,
-          currentIdRef.current,
-          newConfig
-        );
+        await saveSkipConfig(source, id, config);
       }
-      console.log('跳过片头片尾配置已保存:', newConfig);
     } catch (err) {
       console.error('保存跳过片头片尾配置失败:', err);
+      if (artPlayerRef.current) {
+        artPlayerRef.current.notice.show = '跳过设置保存失败';
+      }
     }
   };
 
-  const formatTime = (seconds: number): string => {
-    if (seconds === 0) return '00:00';
-
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const remainingSeconds = Math.round(seconds % 60);
-
-    if (hours === 0) {
-      // 不到一小时，格式为 00:00
-      return `${minutes.toString().padStart(2, '0')}:${remainingSeconds
-        .toString()
-        .padStart(2, '0')}`;
-    } else {
-      // 超过一小时，格式为 00:00:00
-      return `${hours.toString().padStart(2, '0')}:${minutes
-        .toString()
-        .padStart(2, '0')}:${remainingSeconds.toString().padStart(2, '0')}`;
+  function setSkipPoint(art: Artplayer, intro: boolean, previous: string) {
+    const { currentTime, duration } = art;
+    if (
+      !Number.isFinite(currentTime) ||
+      !Number.isFinite(duration) ||
+      currentTime <= 0 ||
+      currentTime >= duration
+    ) {
+      art.notice.show = '请先播放到有效位置';
+      return previous;
     }
-  };
+    const seconds = intro ? currentTime : currentTime - duration;
+    handleSkipConfigChange({
+      ...skipConfigRef.current,
+      [intro ? 'intro_time' : 'outro_time']: seconds,
+    });
+    return (intro ? '' : '-') + formatTime(seconds);
+  }
 
   class CustomHlsJsLoader extends Hls.DefaultConfig.loader {
     constructor(config: any) {
@@ -968,7 +807,7 @@ function PlayPageClient() {
         selected.episodes.length
       );
       const config = (latestConfigs ?? configs)?.[key];
-      if (config) setSkipConfig(config);
+      if (config) skipConfigRef.current = config;
       applyHistory(allRecords, selected);
       selectSource(selected, position);
     };
@@ -1107,12 +946,7 @@ function PlayPageClient() {
   // ---------------------------------------------------------------------------
   // 处理全局快捷键
   const handleKeyboardShortcuts = (e: KeyboardEvent) => {
-    // 忽略输入框中的按键事件
-    if (
-      (e.target as HTMLElement).tagName === 'INPUT' ||
-      (e.target as HTMLElement).tagName === 'TEXTAREA'
-    )
-      return;
+    if (shouldIgnorePlayerShortcut(e)) return;
 
     // Alt + 左箭头 = 上一集
     if (e.altKey && e.key === 'ArrowLeft') {
@@ -1270,7 +1104,7 @@ function PlayPageClient() {
         releaseWakeLock();
       } else if (document.visibilityState === 'visible') {
         // 页面重新可见时，如果正在播放则重新请求 Wake Lock
-        if (artPlayerRef.current && !artPlayerRef.current.paused) {
+        if (artPlayerRef.current && !artPlayerRef.current.video.paused) {
           requestWakeLock();
         }
       }
@@ -1393,7 +1227,8 @@ function PlayPageClient() {
       return;
     }
 
-    // WebKit浏览器或首次创建：销毁之前的播放器实例并创建新的
+    // WebKit 换集会重建播放器，保留用户手动选择的横屏状态。
+    const restoreLandscape = screenRef.current?.landscape;
     if (artPlayerRef.current) {
       cleanupPlayer();
     }
@@ -1410,6 +1245,11 @@ function PlayPageClient() {
         ) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
       const isIOSMobile = isIOSMobileDevice();
+      const nativeHls =
+        isIOSMobile &&
+        Boolean(
+          document.createElement('video').canPlayType('application/vnd.apple.mpegurl')
+        );
 
       // ArtPlayer toggles play/pause immediately on the first tap. Disable its
       // mobile click handlers so we can defer a single tap briefly and let a
@@ -1443,7 +1283,7 @@ function PlayPageClient() {
         mutex: true,
         playsInline: true,
         autoPlayback: false,
-        airplay: true,
+        airplay: false, // TV 投屏按钮已兼容 AirPlay 和 Remote Playback。
         theme: '#22c55e',
         lang: 'zh-cn',
         hotkey: false,
@@ -1459,10 +1299,7 @@ function PlayPageClient() {
             // iPhone/iPad Safari 原生 HLS 对 HEVC/H.265 等 Apple 平台编码
             // 兼容性更好。部分源走 hls.js/MSE 时会出现“有声音无画面”，
             // 因此 iOS 优先交给系统原生播放器解码。
-            if (
-              isIOSMobile &&
-              video.canPlayType('application/vnd.apple.mpegurl')
-            ) {
+            if (nativeHls) {
               if (video.hls) {
                 video.hls.destroy();
                 video.hls = undefined;
@@ -1534,8 +1371,16 @@ function PlayPageClient() {
           {
             html: '去广告',
             icon: '<text x="50%" y="50%" font-size="20" font-weight="bold" text-anchor="middle" dominant-baseline="middle" fill="#ffffff">AD</text>',
-            tooltip: blockAdEnabled ? '已开启' : '已关闭',
+            tooltip: nativeHls
+              ? '原生播放不支持'
+              : blockAdEnabled
+              ? '已开启'
+              : '已关闭',
             onClick() {
+              if (nativeHls) {
+                this.notice.show = 'iOS 原生播放不支持去广告';
+                return '原生播放不支持';
+              }
               const newVal = !blockAdEnabled;
               try {
                 localStorage.setItem('enable_blockad', String(newVal));
@@ -1560,12 +1405,15 @@ function PlayPageClient() {
                 enable: !item.switch,
               };
               handleSkipConfigChange(newConfig);
-              return !item.switch;
+              return newConfig.enable;
             },
           },
           {
             html: '删除跳过配置',
             onClick: function () {
+              this.setting.find('跳过片头片尾').switch = false;
+              this.setting.find('设置片头').tooltip = '设置片头时间';
+              this.setting.find('设置片尾').tooltip = '设置片尾时间';
               handleSkipConfigChange({
                 enable: false,
                 intro_time: 0,
@@ -1582,16 +1430,8 @@ function PlayPageClient() {
               skipConfigRef.current.intro_time === 0
                 ? '设置片头时间'
                 : `${formatTime(skipConfigRef.current.intro_time)}`,
-            onClick: function () {
-              const currentTime = artPlayerRef.current?.currentTime || 0;
-              if (currentTime > 0) {
-                const newConfig = {
-                  ...skipConfigRef.current,
-                  intro_time: currentTime,
-                };
-                handleSkipConfigChange(newConfig);
-                return `${formatTime(currentTime)}`;
-              }
+            onClick(item) {
+              return setSkipPoint(this, true, item.tooltip);
             },
           },
           {
@@ -1602,20 +1442,8 @@ function PlayPageClient() {
               skipConfigRef.current.outro_time >= 0
                 ? '设置片尾时间'
                 : `-${formatTime(-skipConfigRef.current.outro_time)}`,
-            onClick: function () {
-              const outroTime =
-                -(
-                  artPlayerRef.current?.duration -
-                  artPlayerRef.current?.currentTime
-                ) || 0;
-              if (outroTime < 0) {
-                const newConfig = {
-                  ...skipConfigRef.current,
-                  outro_time: outroTime,
-                };
-                handleSkipConfigChange(newConfig);
-                return `-${formatTime(-outroTime)}`;
-              }
+            onClick(item) {
+              return setSkipPoint(this, false, item.tooltip);
             },
           },
         ],
@@ -1637,6 +1465,10 @@ function PlayPageClient() {
             html: '<i class="art-icon flex"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" fill="currentColor"/></svg></i>',
             tooltip: '播放下一集',
             click: function () {
+              if (!detailRef.current?.episodes[currentEpisodeIndexRef.current + 1]) {
+                this.notice.show = '已经是最后一集';
+                return;
+              }
               handleNextEpisode();
             },
           },
@@ -1648,22 +1480,20 @@ function PlayPageClient() {
                   index: 65,
                   html: '<i class="art-icon flex"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4 8V4h4M20 16v4h-4M5.5 18.5A8 8 0 0 1 18.5 5.5M18.5 5.5H14.5M18.5 5.5V9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></i>',
                   tooltip: '手动横屏',
-                  click: function () {
-                    const enabled =
-                      !artRef.current?.classList.contains(
-                        'ios-manual-landscape-player'
-                      );
-                    setIOSManualLandscape(enabled);
-                    return enabled ? '退出横屏' : '手动横屏';
-                  },
+                  click: () => screenRef.current?.toggleLandscape(),
                 },
               ]
             : []),
         ],
       });
 
+      screenRef.current = bindPlayerScreen(artPlayerRef.current, artRef.current);
+      if (restoreLandscape) screenRef.current.toggleLandscape();
+      showExactPlaybackRates(artPlayerRef.current);
+
       if (isMobileDevice) {
         artPlayerRef.current.on('click', () => {
+          if (artPlayerRef.current?.isLock) return;
           if (mobileTapTimerRef.current) {
             clearTimeout(mobileTapTimerRef.current);
           }
@@ -1671,7 +1501,7 @@ function PlayPageClient() {
           const tapDelay = Math.max(250, Artplayer.DBCLICK_TIME || 300) + 20;
           mobileTapTimerRef.current = setTimeout(() => {
             const player = artPlayerRef.current;
-            if (player?.paused) {
+            if (player?.video.paused && !player.isLock) {
               player.play();
             }
             mobileTapTimerRef.current = null;
@@ -1685,7 +1515,7 @@ function PlayPageClient() {
           }
 
           const player = artPlayerRef.current;
-          if (!player) return;
+          if (!player || player.isLock) return;
 
           const currentTime = player.currentTime || 0;
           const duration = player.duration || 0;
@@ -1703,7 +1533,7 @@ function PlayPageClient() {
         setError(null);
 
         // 播放器就绪后，如果正在播放则请求 Wake Lock
-        if (artPlayerRef.current && !artPlayerRef.current.paused) {
+        if (artPlayerRef.current && !artPlayerRef.current.video.paused) {
           requestWakeLock();
         }
       });
@@ -1720,7 +1550,7 @@ function PlayPageClient() {
       });
 
       // 如果播放器初始化时已经在播放状态，则请求 Wake Lock
-      if (artPlayerRef.current && !artPlayerRef.current.paused) {
+      if (artPlayerRef.current && !artPlayerRef.current.video.paused) {
         requestWakeLock();
       }
 
@@ -2022,7 +1852,7 @@ function PlayPageClient() {
                 onClick={() =>
                   videoTitle
                     ? router.push(`/search?q=${encodeURIComponent(videoTitle)}`)
-                    : router.back()
+                    : goBackOrHome(router)
                 }
                 className='w-full px-6 py-3 bg-gradient-to-r from-green-500 to-emerald-600 text-white rounded-xl font-medium hover:from-green-600 hover:to-emerald-700 transform hover:scale-105 transition-all duration-200 shadow-lg hover:shadow-xl'
               >
@@ -2188,6 +2018,8 @@ function PlayPageClient() {
               <h1 className='text-3xl font-bold mb-2 tracking-wide flex items-center flex-shrink-0 text-center md:text-left w-full'>
                 {videoTitle || '影片标题'}
                 <button
+                  aria-label={favorited ? '取消收藏' : '收藏'}
+                  aria-pressed={favorited}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleToggleFavorite();
