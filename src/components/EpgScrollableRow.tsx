@@ -19,12 +19,18 @@ interface EpgScrollableRowProps {
 
 export default function EpgScrollableRow({
   programs,
-  currentTime = new Date(),
+  currentTime,
   isLoading = false,
 }: EpgScrollableRowProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isHovered, setIsHovered] = useState(false);
-  const [currentPlayingIndex, setCurrentPlayingIndex] = useState<number>(-1);
+  const [now, setNow] = useState(Date.now);
+  const timestamp = currentTime?.getTime() ?? now;
+  const currentPlayingIndex = programs.findIndex((program) => {
+    const start = parseCustomTimeFormat(program.start).getTime();
+    const end = parseCustomTimeFormat(program.end).getTime();
+    return timestamp >= start && timestamp < end;
+  });
 
   // 处理滚轮事件，实现横向滚动
   const handleWheel = (e: WheelEvent) => {
@@ -52,7 +58,7 @@ export default function EpgScrollableRow({
   // 自动滚动到正在播放的节目
   const scrollToCurrentProgram = () => {
     if (containerRef.current) {
-      const currentProgramIndex = programs.findIndex(program => isCurrentlyPlaying(program));
+      const currentProgramIndex = currentPlayingIndex;
       if (currentProgramIndex !== -1) {
         const programElement = containerRef.current.children[currentProgramIndex] as HTMLElement;
         if (programElement) {
@@ -90,59 +96,19 @@ export default function EpgScrollableRow({
     };
   }, [isHovered]);
 
-  // 组件加载后自动滚动到正在播放的节目
+  // Keep the current-program button accurate without a parent rerender.
   useEffect(() => {
-    // 延迟执行，确保DOM完全渲染
-    const timer = setTimeout(() => {
-      // 初始化当前正在播放的节目索引
-      const initialPlayingIndex = programs.findIndex(program => isCurrentlyPlaying(program));
-      setCurrentPlayingIndex(initialPlayingIndex);
-      scrollToCurrentProgram();
-    }, 100);
-
-    return () => clearTimeout(timer);
-  }, [programs, currentTime]);
-
-  // 定时刷新正在播放状态
-  useEffect(() => {
-    // 每分钟刷新一次正在播放状态
-    const interval = setInterval(() => {
-      // 更新当前正在播放的节目索引
-      const newPlayingIndex = programs.findIndex(program => {
-        try {
-          const start = parseCustomTimeFormat(program.start);
-          const end = parseCustomTimeFormat(program.end);
-          return currentTime >= start && currentTime < end;
-        } catch {
-          return false;
-        }
-      });
-
-      if (newPlayingIndex !== currentPlayingIndex) {
-        setCurrentPlayingIndex(newPlayingIndex);
-        // 如果正在播放的节目发生变化，自动滚动到新位置
-        scrollToCurrentProgram();
-      }
-    }, 60000); // 60秒 = 1分钟
-
+    if (currentTime || !programs.length) return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 60000);
     return () => clearInterval(interval);
-  }, [programs, currentTime, currentPlayingIndex]);
+  }, [currentTime, programs.length]);
 
-  // 格式化时间显示
-  const formatTime = (timeString: string) => {
-    return formatTimeToHHMM(timeString);
-  };
+  useEffect(() => {
+    if (!isLoading && currentPlayingIndex >= 0) scrollToCurrentProgram();
+  }, [programs, currentPlayingIndex, isLoading]);
 
-  // 判断节目是否正在播放
-  const isCurrentlyPlaying = (program: EpgProgram) => {
-    try {
-      const start = parseCustomTimeFormat(program.start);
-      const end = parseCustomTimeFormat(program.end);
-      return currentTime >= start && currentTime < end;
-    } catch {
-      return false;
-    }
-  };
+  const formatTime = formatTimeToHHMM;
 
   // 加载中状态
   if (isLoading) {
