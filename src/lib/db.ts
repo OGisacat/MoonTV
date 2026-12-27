@@ -2,6 +2,7 @@
 
 import { AdminConfig } from './admin.types';
 import { KvrocksStorage } from './kvrocks.db';
+import { isHashed } from './password';
 import { RedisStorage } from './redis.db';
 import { Favorite, IStorage, PlayRecord, SkipConfig } from './types';
 import { UpstashRedisStorage } from './upstash.db';
@@ -165,6 +166,15 @@ export class DbManager {
   // ---------- 用户相关 ----------
   async registerUser(userName: string, password: string): Promise<void> {
     await this.storage.registerUser(userName, password);
+  }
+
+  // 仅导入备份时使用，旧版明文仍走正常注册流程。
+  async restoreUser(userName: string, stored: string): Promise<void> {
+    if (isHashed(stored) && /^[0-9a-f]+:[0-9a-f]+$/i.test(stored)) {
+      await this.storage.restoreUserHash(userName, stored);
+    } else {
+      await this.registerUser(userName, stored);
+    }
   }
 
   async verifyUser(userName: string, password: string): Promise<boolean> {

@@ -13,6 +13,10 @@ export const runtime = 'nodejs';
 
 const gunzipAsync = promisify(gunzip);
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 export async function POST(req: NextRequest) {
   try {
     // 检查存储类型
@@ -72,27 +76,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: '备份文件格式错误' }, { status: 400 });
     }
 
-    // 验证数据格式
-    if (!importData.data || !importData.data.adminConfig || !importData.data.userData) {
+    // 先检查配置和账号，再执行覆盖。旧版备份可能不含密码。
+    const { adminConfig, userData } = importData?.data ?? {};
+    if (
+      !isRecord(adminConfig) ||
+      !isRecord(userData) ||
+      Object.values(userData).some(
+        (user) =>
+          !isRecord(user) ||
+          (user.password != null && typeof user.password !== 'string')
+      )
+    ) {
       return NextResponse.json({ error: '备份文件格式无效' }, { status: 400 });
     }
-
-    // 开始导入数据 - 先清空现有数据
+    const config = configSelfCheck(importData.data.adminConfig);
     await db.clearAllData();
+    await db.saveAdminConfig(config);
+    await setCachedConfig(config);
 
-    // 导入管理员配置
-    importData.data.adminConfig = configSelfCheck(importData.data.adminConfig);
-    await db.saveAdminConfig(importData.data.adminConfig);
-    await setCachedConfig(importData.data.adminConfig);
-
-    // 导入用户数据
-    const userData = importData.data.userData;
-    for (const username in userData) {
-      const user = userData[username];
-
-      // 重新注册用户（包含密码）
+    for (const username of Object.keys(userData)) {
+      const user = importData.data.userData[username];
       if (user.password) {
-        await db.registerUser(username, user.password);
+        await db.restoreUser(username, user.password);
       }
 
       // 导入播放记录
