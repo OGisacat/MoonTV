@@ -191,7 +191,7 @@ const SearchResultFilter: React.FC<SearchResultFilterProps> = ({ categories, val
               ? 'text-gray-700 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 cursor-pointer'
               : 'text-green-600 hover:text-green-700 dark:text-green-400 dark:hover:text-green-300 cursor-pointer'
               }`}
-            aria-label={`按年份${mergedValues.yearOrder === 'none' ? '排序' : mergedValues.yearOrder === 'desc' ? '降序' : '升序'}排序`}
+            aria-label={`按年份${mergedValues.yearOrder === 'none' ? '' : mergedValues.yearOrder === 'desc' ? '降序' : '升序'}排序`}
           >
             <span>年份</span>
             {mergedValues.yearOrder === 'none' ? (
