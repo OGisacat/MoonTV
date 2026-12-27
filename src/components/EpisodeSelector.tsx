@@ -91,13 +91,23 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
 
   // 主要的 tab 状态：'episodes' 或 'sources'
   // 当只有一集时默认展示 "换源"，并隐藏 "选集" 标签
-  const [activeTab, setActiveTab] = useState<'episodes' | 'sources'>(
+  const [selectedTab, setSelectedTab] = useState<'episodes' | 'sources'>(
     totalEpisodes > 1 ? 'episodes' : 'sources'
   );
+  const activeTab = totalEpisodes > 1 ? selectedTab : 'sources';
 
-  // 当前分页索引（0 开始）
-  const initialPage = Math.floor((value - 1) / episodesPerPage);
-  const [currentPage, setCurrentPage] = useState<number>(initialPage);
+  // 默认跟随播放集数，手动翻页后允许浏览其他页，直到选集或换源。
+  const [manualPage, setManualPage] = useState<number | null>(null);
+  useEffect(() => {
+    setManualPage(null);
+  }, [value, currentSource, currentId, totalEpisodes, episodesPerPage]);
+
+  const playbackPage =
+    value >= 1 && value <= totalEpisodes
+      ? Math.floor((value - 1) / episodesPerPage)
+      : 0;
+  const currentPage =
+    manualPage !== null && manualPage < pageCount ? manualPage : playbackPage;
 
   // 是否倒序显示
   const [descending, setDescending] = useState<boolean>(false);
@@ -312,21 +322,16 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
         behavior: 'smooth',
       });
     }
-  }, [displayPage, pageCount]);
+  }, [activeTab, displayPage, pageCount]);
 
   // 处理换源tab点击，只在点击时才搜索
   const handleSourceTabClick = () => {
-    setActiveTab('sources');
+    setSelectedTab('sources');
   };
 
   const handleCategoryClick = useCallback(
     (index: number) => {
-      if (descending) {
-        // 在倒序时，需要将显示索引转换为实际索引
-        setCurrentPage(pageCount - 1 - index);
-      } else {
-        setCurrentPage(index);
-      }
+      setManualPage(descending ? pageCount - 1 - index : index);
     },
     [descending, pageCount]
   );
@@ -357,7 +362,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
       <div className='flex mb-1 -mx-6 flex-shrink-0'>
         {totalEpisodes > 1 && (
           <div
-            onClick={() => setActiveTab('episodes')}
+            onClick={() => setSelectedTab('episodes')}
             className={`flex-1 py-3 px-6 text-center cursor-pointer transition-all duration-200 font-medium
               ${activeTab === 'episodes'
                 ? 'text-green-600 dark:text-green-400'
@@ -420,6 +425,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
             </div>
             {/* 向上/向下按钮 */}
             <button
+              aria-label={descending ? '正序显示' : '倒序显示'}
               className='flex-shrink-0 w-8 h-8 rounded-md flex items-center justify-center text-gray-700 hover:text-green-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:text-green-400 dark:hover:bg-white/20 transition-colors transform translate-y-[-4px]'
               onClick={() => {
                 // 切换集数排序（正序/倒序）
