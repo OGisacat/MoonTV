@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getAuthInfoFromCookie } from '@/lib/auth';
-import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
-import { searchFromApi } from '@/lib/downstream';
-import { yellowWords } from '@/lib/yellow';
+import { getAvailableApiSites, getConfig } from '@/lib/config';
+
+import { searchHeaders, searchSite } from '../search-site';
 
 export const runtime = 'nodejs';
 
@@ -15,21 +15,13 @@ export async function GET(request: NextRequest) {
   }
 
   const { searchParams } = new URL(request.url);
-  const query = searchParams.get('q');
+  const query = searchParams.get('q')?.trim();
   const resourceId = searchParams.get('resourceId');
 
   if (!query || !resourceId) {
-    const cacheTime = await getCacheTime();
     return NextResponse.json(
       { result: null, error: '缺少必要参数: q 或 resourceId' },
-      {
-        headers: {
-          'Cache-Control': `public, max-age=${cacheTime}, s-maxage=${cacheTime}`,
-          'CDN-Cache-Control': `public, s-maxage=${cacheTime}`,
-          'Vercel-CDN-Cache-Control': `public, s-maxage=${cacheTime}`,
-          'Netlify-Vary': 'query',
-        },
-      }
+      { headers: searchHeaders }
     );
   }
 
@@ -49,37 +41,20 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const results = await searchFromApi(targetSite, query);
-    let result = results.filter((r) => r.title === query);
-    if (!config.SiteConfig.DisableYellowFilter) {
-      result = result.filter((result) => {
-        const typeName = result.type_name || '';
-        return !yellowWords.some((word: string) => typeName.includes(word));
-      });
-    }
-    const cacheTime = await getCacheTime();
-
+    const results = await searchSite(
+      targetSite,
+      query,
+      config.SiteConfig,
+      request.signal
+    );
+    const result = results.filter((r) => r.title === query);
     if (result.length === 0) {
       return NextResponse.json(
-        {
-          error: '未找到结果',
-          result: null,
-        },
-        { status: 404 }
-      );
-    } else {
-      return NextResponse.json(
-        { results: result },
-        {
-          headers: {
-            'Cache-Control': `public, max-age=${cacheTime}, s-maxage=${cacheTime}`,
-            'CDN-Cache-Control': `public, s-maxage=${cacheTime}`,
-            'Vercel-CDN-Cache-Control': `public, s-maxage=${cacheTime}`,
-            'Netlify-Vary': 'query',
-          },
-        }
+        { error: '未找到结果', result: null },
+        { status: 404, headers: searchHeaders }
       );
     }
+    return NextResponse.json({ results: result }, { headers: searchHeaders });
   } catch (error) {
     return NextResponse.json(
       {

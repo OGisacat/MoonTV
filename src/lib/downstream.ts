@@ -26,8 +26,9 @@ async function searchWithCache(
   query: string,
   page: number,
   url: string,
-  timeoutMs = 8000
+  signal?: AbortSignal
 ): Promise<{ results: SearchResult[]; pageCount?: number }> {
+  if (signal?.aborted) return { results: [] };
   // 先查缓存
   const cached = getCachedSearchPage(apiSite.key, query, page);
   if (cached) {
@@ -40,15 +41,23 @@ async function searchWithCache(
 
   // 缓存未命中，发起网络请求
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  const timeoutId = setTimeout(abort, 8000);
+  // Node 20 支持组合信号，避免为每个源在同一个请求上注册监听器。
+  let pageSignal = controller.signal;
+  if (signal) {
+    if ('any' in AbortSignal && typeof AbortSignal.any === 'function') {
+      pageSignal = AbortSignal.any([signal, pageSignal]);
+    } else {
+      signal.addEventListener('abort', abort, { once: true });
+    }
+  }
 
   try {
     const response = await fetch(url, {
       headers: API_CONFIG.search.headers,
-      signal: controller.signal,
+      signal: pageSignal,
     });
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) {
       if (response.status === 403) {
@@ -58,6 +67,7 @@ async function searchWithCache(
     }
 
     const data = await response.json();
+    if (signal?.aborted) return { results: [] };
     if (
       !data ||
       !data.list ||
@@ -124,72 +134,54 @@ async function searchWithCache(
     // 写入缓存（成功）
     setCachedSearchPage(apiSite.key, query, page, 'ok', results, pageCount);
     return { results, pageCount };
-  } catch (error: any) {
-    clearTimeout(timeoutId);
-    // 识别被 AbortController 中止（超时）
-    const aborted = error?.name === 'AbortError' || error?.code === 20 || error?.message?.includes('aborted');
-    if (aborted) {
+  } catch {
+    // 用户取消不等于源超时，不能让下一次搜索命中失败缓存。
+    if (controller.signal.aborted && !signal?.aborted) {
       setCachedSearchPage(apiSite.key, query, page, 'timeout', []);
     }
     return { results: [] };
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
 export async function searchFromApi(
   apiSite: ApiSite,
-  query: string
+  query: string,
+  options: { signal?: AbortSignal; maxPages?: number } = {}
 ): Promise<SearchResult[]> {
   try {
-    const apiBaseUrl = apiSite.api;
-    const apiUrl =
-      apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(query);
+    const { signal } = options;
+    const encodedQuery = encodeURIComponent(query);
+    const first = await searchWithCache(
+      apiSite,
+      query,
+      1,
+      apiSite.api + API_CONFIG.search.path + encodedQuery,
+      signal
+    );
+    if (signal?.aborted) return [];
+    if (!first.pageCount || first.pageCount <= 1) return first.results;
 
-    // 使用新的缓存搜索函数处理第一页
-    const firstPageResult = await searchWithCache(apiSite, query, 1, apiUrl, 8000);
-    const results = firstPageResult.results;
-    const pageCountFromFirst = firstPageResult.pageCount;
-
-    const config = await getConfig();
-    const MAX_SEARCH_PAGES: number = config.SiteConfig.SearchDownstreamMaxPage;
-
-    // 获取总页数
-    const pageCount = pageCountFromFirst || 1;
-    // 确定需要获取的额外页数
-    const pagesToFetch = Math.min(pageCount - 1, MAX_SEARCH_PAGES - 1);
-
-    // 如果有额外页数，获取更多页的结果
-    if (pagesToFetch > 0) {
-      const additionalPagePromises = [];
-
-      for (let page = 2; page <= pagesToFetch + 1; page++) {
-        const pageUrl =
-          apiBaseUrl +
-          API_CONFIG.search.pagePath
-            .replace('{query}', encodeURIComponent(query))
-            .replace('{page}', page.toString());
-
-        const pagePromise = (async () => {
-          // 使用新的缓存搜索函数处理分页
-          const pageResult = await searchWithCache(apiSite, query, page, pageUrl, 8000);
-          return pageResult.results;
-        })();
-
-        additionalPagePromises.push(pagePromise);
-      }
-
-      // 等待所有额外页的结果
-      const additionalResults = await Promise.all(additionalPagePromises);
-
-      // 合并所有页的结果
-      additionalResults.forEach((pageResults) => {
-        if (pageResults.length > 0) {
-          results.push(...pageResults);
-        }
-      });
+    const maxPages =
+      options.maxPages ?? (await getConfig()).SiteConfig.SearchDownstreamMaxPage;
+    const lastPage = Math.min(first.pageCount, maxPages);
+    const pending = [];
+    for (let page = 2; page <= lastPage; page++) {
+      const url =
+        apiSite.api +
+        API_CONFIG.search.pagePath
+          .replace('{query}', encodedQuery)
+          .replace('{page}', page.toString());
+      pending.push(searchWithCache(apiSite, query, page, url, signal));
     }
+    const pages = await Promise.all(pending);
+    if (signal?.aborted) return [];
 
-    return results;
-  } catch (error) {
+    // 第一页数组由缓存共享，拼接时始终产生新数组。
+    return first.results.concat(...pages.map((page) => page.results));
+  } catch {
     return [];
   }
 }

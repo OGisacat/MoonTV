@@ -160,7 +160,10 @@ export class UpstashRedisStorage implements IStorage {
   }
 
   async registerUser(userName: string, password: string): Promise<void> {
-    const hashed = hashPassword(password);
+    await this.restoreUserHash(userName, hashPassword(password));
+  }
+
+  async restoreUserHash(userName: string, hashed: string): Promise<void> {
     await withRetry(() => this.client.set(this.userPwdKey(userName), hashed));
     // 维护用户集合
     await withRetry(() => this.client.sadd(this.usersSetKey(), userName));

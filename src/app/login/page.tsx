@@ -122,8 +122,9 @@ function LoginPageClient() {
             )
           );
         }
-      } catch (debugError) {
-        console.warn('读取认证诊断日志失败:', debugError);
+      } catch {
+        // 诊断日志损坏或浏览器禁止访问本地存储时，仍可正常登录。
+        setAuthDebugText('');
       }
     }
   }, [searchParams]);

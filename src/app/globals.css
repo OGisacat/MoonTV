@@ -175,6 +175,26 @@ div[data-media-provider] video {
   }
 }
 
+/* Cover the page behind the video, including Safari's top safe area. */
+html.player-fullscreen,
+html.player-fullscreen body {
+  background: #000 !important;
+  color-scheme: dark !important;
+}
+
+html.player-fullscreen body::after {
+  content: '';
+  position: fixed;
+  inset: 0 0 auto;
+  height: env(safe-area-inset-top, 0px);
+  background: #000;
+  pointer-events: none;
+  z-index: 2147483647;
+}
+
+html.player-fullscreen .mobile-header {
+  display: none;
+}
 
 /* iOS manual landscape mode. VisualViewport sizing is injected from JS so
    the rotated player stays centered in the actually visible area. */
@@ -182,7 +202,6 @@ html.ios-manual-landscape-page,
 body.ios-manual-landscape-page {
   overflow: hidden !important;
   overscroll-behavior: none !important;
-  background: #000 !important;
 }
 
 body.ios-manual-landscape-page::before {

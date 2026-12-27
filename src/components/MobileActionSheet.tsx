@@ -1,6 +1,7 @@
 import { Radio, X } from 'lucide-react';
 import Image from 'next/image';
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 interface ActionItem {
   id: string;
@@ -160,16 +161,17 @@ const MobileActionSheet: React.FC<MobileActionSheetProps> = ({
     }
   };
 
-  return (
+  // 虚拟列表使用 transform 定位每行，弹层需要脱离该容器才能覆盖整个视口。
+  return createPortal(
     <div
+      role="dialog"
+      aria-label={title}
+      aria-modal="true"
       className="fixed inset-0 z-[9999] flex items-end justify-center"
       onTouchMove={(e) => {
         // 阻止最外层容器的触摸移动，防止背景滚动
         e.preventDefault();
         e.stopPropagation();
-      }}
-      style={{
-        touchAction: 'none', // 禁用所有触摸操作
       }}
     >
       {/* 背景遮罩 */}
@@ -194,7 +196,7 @@ const MobileActionSheet: React.FC<MobileActionSheetProps> = ({
 
       {/* 操作表单 */}
       <div
-        className="relative w-full max-w-lg mx-4 mb-4 bg-white dark:bg-gray-900 rounded-2xl shadow-2xl transition-all duration-200 ease-out"
+        className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain mx-4 mb-4 bg-white dark:bg-gray-900 rounded-2xl shadow-2xl transition-all duration-200 ease-out"
         onTouchMove={(e) => {
           // 允许操作表单内部滚动，阻止事件冒泡到外层
           e.stopPropagation();
@@ -245,6 +247,7 @@ const MobileActionSheet: React.FC<MobileActionSheetProps> = ({
           </div>
 
           <button
+            aria-label="关闭操作菜单"
             onClick={onClose}
             className="p-2 rounded-full hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors duration-150"
           >
@@ -342,7 +345,8 @@ const MobileActionSheet: React.FC<MobileActionSheetProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
 

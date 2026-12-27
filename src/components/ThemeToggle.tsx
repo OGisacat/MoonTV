@@ -7,22 +7,12 @@ import { usePathname } from 'next/navigation';
 import { useTheme } from 'next-themes';
 import { useEffect, useState } from 'react';
 
+import { setThemeColor } from '@/lib/player-screen';
+
 export function ThemeToggle() {
   const [mounted, setMounted] = useState(false);
   const { setTheme, resolvedTheme } = useTheme();
   const pathname = usePathname();
-
-  const setThemeColor = (theme?: string) => {
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (!meta) {
-      const meta = document.createElement('meta');
-      meta.name = 'theme-color';
-      meta.content = theme === 'dark' ? '#0c111c' : '#f9fbfe';
-      document.head.appendChild(meta);
-    } else {
-      meta.setAttribute('content', theme === 'dark' ? '#0c111c' : '#f9fbfe');
-    }
-  };
 
   useEffect(() => {
     setMounted(true);

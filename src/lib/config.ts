@@ -4,9 +4,9 @@ import { db } from '@/lib/db';
 
 import { AdminConfig } from './admin.types';
 import {
+  decorateSourceName,
   DEFAULT_API_SITES,
   DEFAULT_CONFIG_FILE,
-  decorateSourceName,
   getSourceHost,
 } from './default-sources';
 

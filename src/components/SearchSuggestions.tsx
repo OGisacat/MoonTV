@@ -124,7 +124,7 @@ export default function SearchSuggestions({
   // 处理键盘事件，特别是回车键
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' && isVisible) {
+      if (e.key === 'Enter' && !e.isComposing && (e.target as HTMLElement)?.id === 'searchInput') {
         // 阻止默认行为，避免浏览器自动选择建议
         e.preventDefault();
         e.stopPropagation();
@@ -152,6 +152,7 @@ export default function SearchSuggestions({
     >
       {suggestions.map((suggestion) => (
         <button
+          type='button'
           key={`related-${suggestion.text}`}
           onClick={() => onSelect(suggestion.text)}
           className="w-full px-4 py-3 text-left hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors duration-150 flex items-center gap-3"

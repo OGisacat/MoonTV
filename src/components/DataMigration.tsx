@@ -41,9 +41,8 @@ const AlertModal = ({
     if (isOpen) {
       setIsVisible(true);
       if (timer) {
-        setTimeout(() => {
-          onClose();
-        }, timer);
+        const timeout = setTimeout(onClose, timer);
+        return () => clearTimeout(timeout);
       }
     } else {
       setIsVisible(false);
@@ -114,8 +113,8 @@ const AlertModal = ({
                 </button>
                 <button
                   onClick={() => {
-                    onConfirm();
                     onClose();
+                    onConfirm();
                   }}
                   className="px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
                 >
@@ -166,7 +165,7 @@ const DataMigration = ({ onRefreshConfig }: DataMigrationProps) => {
   };
 
   const hideAlert = () => {
-    setAlertModal(prev => ({ ...prev, isOpen: false }));
+    setAlertModal({ isOpen: false, type: 'success', title: '' });
   };
 
   // 导出数据
@@ -239,14 +238,11 @@ const DataMigration = ({ onRefreshConfig }: DataMigrationProps) => {
 
   // 文件选择处理
   const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      setSelectedFile(file);
-    }
+    setSelectedFile(event.target.files?.[0] ?? null);
   };
 
   // 导入数据
-  const handleImport = async () => {
+  const handleImport = () => {
     if (!selectedFile) {
       showAlert({
         type: 'error',
@@ -265,12 +261,23 @@ const DataMigration = ({ onRefreshConfig }: DataMigrationProps) => {
       return;
     }
 
+    showAlert({
+      type: 'warning',
+      title: '确认覆盖现有数据？',
+      message: `导入「${selectedFile.name}」会清空现有用户、配置和观看记录。操作无法撤销，请先备份当前数据。`,
+      confirmText: '确认覆盖并导入',
+      showConfirm: true,
+      onConfirm: () => importBackup(selectedFile, importPassword),
+    });
+  };
+
+  const importBackup = async (file: File, password: string) => {
     try {
       setIsImporting(true);
 
       const formData = new FormData();
-      formData.append('file', selectedFile);
-      formData.append('password', importPassword);
+      formData.append('file', file);
+      formData.append('password', password);
 
       const response = await fetch('/api/admin/data_migration/import', {
         method: 'POST',

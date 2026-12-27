@@ -15,6 +15,7 @@ import {
   saveFavorite,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
+import { bindPlayerScreen, shouldIgnorePlayerShortcut } from '@/lib/player-screen';
 import { parseCustomTimeFormat } from '@/lib/time';
 
 import EpgScrollableRow from '@/components/EpgScrollableRow';
@@ -82,7 +83,7 @@ function LivePageClient() {
   const [needLoadChannel] = useState(searchParams.get('id'));
 
   // 播放器相关
-  const [videoUrl, setVideoUrl] = useState('');
+  const videoUrl = currentChannel?.url || '';
   const [isVideoLoading, setIsVideoLoading] = useState(false);
   const [unsupportedType, setUnsupportedType] = useState<string | null>(null);
 
@@ -215,6 +216,7 @@ function LivePageClient() {
 
   // 播放器引用
   const artPlayerRef = useRef<any>(null);
+  const screenRef = useRef<ReturnType<typeof bindPlayerScreen> | null>(null);
   const artRef = useRef<HTMLDivElement | null>(null);
 
   // 分组标签滚动相关
@@ -295,7 +297,7 @@ function LivePageClient() {
       setIsVideoLoading(true);
 
       // 从 cachedLiveChannels 获取频道信息
-      const response = await fetch(`/api/live/channels?source=${source.key}`);
+      const response = await fetch(`/api/live/channels?source=${encodeURIComponent(source.key)}`);
       if (!response.ok) {
         throw new Error('获取频道列表失败');
       }
@@ -342,26 +344,11 @@ function LivePageClient() {
         )
       );
 
-      // 默认选中第一个频道
-      if (channels.length > 0) {
-        if (needLoadChannel) {
-          const foundChannel = channels.find((c: LiveChannel) => c.id === needLoadChannel);
-          if (foundChannel) {
-            setCurrentChannel(foundChannel);
-            setVideoUrl(foundChannel.url);
-            // 延迟滚动到选中的频道
-            setTimeout(() => {
-              scrollToChannel(foundChannel);
-            }, 200);
-          } else {
-            setCurrentChannel(channels[0]);
-            setVideoUrl(channels[0].url);
-          }
-        } else {
-          setCurrentChannel(channels[0]);
-          setVideoUrl(channels[0].url);
-        }
-      }
+      const selected =
+        ((!needLoadSource || source.key === needLoadSource) &&
+          channels.find((item) => item.id === needLoadChannel)) ||
+        channels[0];
+      setCurrentChannel(selected);
 
       // 按分组组织频道
       const grouped = channels.reduce((acc, channel) => {
@@ -375,33 +362,10 @@ function LivePageClient() {
 
       setGroupedChannels(grouped);
 
-      // 默认选中当前加载的channel所在的分组，如果没有则选中第一个分组
-      let targetGroup = '';
-      if (needLoadChannel) {
-        const foundChannel = channels.find((c: LiveChannel) => c.id === needLoadChannel);
-        if (foundChannel) {
-          targetGroup = foundChannel.group || '其他';
-        }
-      }
-
-      // 如果目标分组不存在，则使用第一个分组
-      if (!targetGroup || !grouped[targetGroup]) {
-        targetGroup = Object.keys(grouped)[0] || '';
-      }
-
-      // 先设置过滤后的频道列表，但不设置选中的分组
-      setFilteredChannels(targetGroup ? grouped[targetGroup] : channels);
-
-      // 触发模拟点击分组，让模拟点击来设置分组状态和触发滚动
-      if (targetGroup) {
-        // 确保切换到频道tab
-        setActiveTab('channels');
-
-        // 使用更长的延迟，确保状态更新和DOM渲染完成
-        setTimeout(() => {
-          simulateGroupClick(targetGroup);
-        }, 500); // 增加延迟时间，确保状态更新和DOM渲染完成
-      }
+      // 直接定位到当前分组，避免延迟模拟点击覆盖手动选择。
+      setSelectedGroup(selected.group);
+      setFilteredChannels(grouped[selected.group]);
+      setActiveTab('channels');
 
       setIsVideoLoading(false);
     } catch (err) {
@@ -424,6 +388,7 @@ function LivePageClient() {
 
   // 切换直播源
   const handleSourceChange = async (source: LiveSource) => {
+    if (isSwitchingSource || source.key === currentSource?.key) return;
     try {
       // 设置切换状态，锁住频道切换器
       setIsSwitchingSource(true);
@@ -434,8 +399,11 @@ function LivePageClient() {
       // 重置不支持的类型状态
       setUnsupportedType(null);
 
-      // 清空节目单信息
-      setEpgData(null);
+      // 新源为空或请求失败时，不能继续显示或收藏上一个源的频道。
+      setCurrentChannel(null);
+      setSelectedGroup('');
+      setFavorited(false);
+      favoritedRef.current = false;
 
       setCurrentSource(source);
       await fetchChannels(source);
@@ -450,52 +418,44 @@ function LivePageClient() {
     }
   };
 
-  // 切换频道
-  const handleChannelChange = async (channel: LiveChannel) => {
-    // 如果正在切换直播源，则禁用频道切换
-    if (isSwitchingSource) return;
-
-    // 首先销毁当前播放器
+  const handleChannelChange = (channel: LiveChannel) => {
+    if (isSwitchingSource || currentChannel?.id === channel.id) return;
     cleanupPlayer();
-
-    // 重置不支持的类型状态
-    setUnsupportedType(null);
-
     setCurrentChannel(channel);
-    setVideoUrl(channel.url);
-
-    // 自动滚动到选中的频道位置
-    setTimeout(() => {
-      scrollToChannel(channel);
-    }, 100);
-
-    // 获取节目单信息
-    if (channel.tvgId && currentSource) {
-      try {
-        setIsEpgLoading(true); // 开始加载 EPG 数据
-        const response = await fetch(`/api/live/epg?source=${currentSource.key}&tvgId=${channel.tvgId}`);
-        if (response.ok) {
-          const result = await response.json();
-          if (result.success) {
-            // 清洗EPG数据，去除重叠的节目
-            const cleanedData = {
-              ...result.data,
-              programs: cleanEpgData(result.data.programs)
-            };
-            setEpgData(cleanedData);
-          }
-        }
-      } catch (error) {
-        console.error('获取节目单信息失败:', error);
-      } finally {
-        setIsEpgLoading(false); // 无论成功失败都结束加载状态
-      }
-    } else {
-      // 如果没有 tvgId 或 currentSource，清空 EPG 数据
-      setEpgData(null);
-      setIsEpgLoading(false);
-    }
   };
+
+  // 首次播放、收藏直达和切换频道使用同一套节目单加载逻辑。
+  useEffect(() => {
+    setEpgData(null);
+    if (!currentChannel?.tvgId || !currentSource) {
+      setIsEpgLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const params = new URLSearchParams({
+      source: currentSource.key,
+      tvgId: currentChannel.tvgId,
+    });
+    setIsEpgLoading(true);
+    fetch('/api/live/epg?' + params, { signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((result) => {
+        if (!signal.aborted && result?.success) {
+          setEpgData({
+            ...result.data,
+            programs: cleanEpgData(result.data.programs),
+          });
+        }
+      })
+      .catch((err) => {
+        if (!signal.aborted) console.error('获取节目单信息失败:', err);
+      })
+      .finally(() => {
+        if (!signal.aborted) setIsEpgLoading(false);
+      });
+    return () => controller.abort();
+  }, [currentSource, currentChannel]);
 
   // 滚动到指定频道位置的函数
   const scrollToChannel = (channel: LiveChannel) => {
@@ -521,36 +481,19 @@ function LivePageClient() {
     }
   };
 
-  // 模拟点击分组的函数
-  const simulateGroupClick = (group: string, retryCount = 0) => {
-    if (!groupContainerRef.current) {
-      if (retryCount < 10) {
-        setTimeout(() => {
-          simulateGroupClick(group, retryCount + 1);
-        }, 200);
-        return;
-      } else {
-        return;
-      }
+  useEffect(() => {
+    if (!loading && activeTab === 'channels' && currentChannel) {
+      scrollToChannel(currentChannel);
     }
-
-    // 直接通过 data-group 属性查找目标按钮
-    const targetButton = groupContainerRef.current.querySelector(`[data-group="${group}"]`) as HTMLButtonElement;
-
-    if (targetButton) {
-      // 手动设置分组状态，确保状态一致性
-      setSelectedGroup(group);
-
-      // 触发点击事件
-      (targetButton as HTMLButtonElement).click();
-    }
-  };
+  }, [loading, activeTab, currentChannel]);
 
   // 清理播放器资源的统一函数
   const cleanupPlayer = () => {
     // 重置不支持的类型状态
     setUnsupportedType(null);
 
+    screenRef.current?.destroy();
+    screenRef.current = null;
     if (artPlayerRef.current) {
       try {
         // 先暂停播放
@@ -697,15 +640,20 @@ function LivePageClient() {
   // 检查收藏状态
   useEffect(() => {
     if (!currentSource || !currentChannel) return;
+    let stale = false;
     (async () => {
       try {
         const fav = await checkIsFavorited(`live_${currentSource.key}`, `live_${currentChannel.id}`);
+        if (stale) return;
         setFavorited(fav);
         favoritedRef.current = fav;
       } catch (err) {
         console.error('检查收藏状态失败:', err);
       }
     })();
+    return () => {
+      stale = true;
+    };
   }, [currentSource, currentChannel]);
 
   // 监听收藏数据更新事件
@@ -848,6 +796,8 @@ function LivePageClient() {
 
   // 播放器初始化
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     const preload = async () => {
       if (
         !Artplayer ||
@@ -868,13 +818,19 @@ function LivePageClient() {
 
       // precheck type
       let type = 'm3u8';
-      const precheckUrl = `/api/live/precheck?url=${encodeURIComponent(videoUrl)}&moontv-source=${currentSourceRef.current?.key || ''}`;
-      const precheckResponse = await fetch(precheckUrl);
+      const params = new URLSearchParams({
+        url: videoUrl,
+        'moontv-source': currentSource?.key || '',
+      });
+      const precheckUrl = '/api/live/precheck?' + params;
+      const precheckResponse = await fetch(precheckUrl, { signal });
+      if (signal.aborted) return;
       if (!precheckResponse.ok) {
         console.error('预检查失败:', precheckResponse.statusText);
         return;
       }
       const precheckResult = await precheckResponse.json();
+      if (signal.aborted || !artRef.current) return;
       if (precheckResult.success) {
         type = precheckResult.type;
       }
@@ -890,7 +846,7 @@ function LivePageClient() {
       setUnsupportedType(null);
 
       const customType = { m3u8: m3u8Loader };
-      const targetUrl = `/api/proxy/m3u8?url=${encodeURIComponent(videoUrl)}&moontv-source=${currentSourceRef.current?.key || ''}`;
+      const targetUrl = '/api/proxy/m3u8?' + params;
       try {
         // 创建新的播放器实例
         Artplayer.USE_RAF = false;
@@ -939,6 +895,7 @@ function LivePageClient() {
           },
         });
 
+        screenRef.current = bindPlayerScreen(artPlayerRef.current, artRef.current);
         // 监听播放器事件
         artPlayerRef.current.on('ready', () => {
           setError(null);
@@ -978,8 +935,13 @@ function LivePageClient() {
         // 不设置错误，只记录日志
       }
     }
-    preload();
-  }, [Artplayer, Hls, videoUrl, currentChannel, loading]);
+    preload().catch((err) => {
+      if (signal.aborted) return;
+      console.error('直播预检查失败:', err);
+      setIsVideoLoading(false);
+    });
+    return () => controller.abort();
+  }, [videoUrl, currentChannel, currentSource, loading]);
 
   // 清理播放器资源
   useEffect(() => {
@@ -1005,12 +967,7 @@ function LivePageClient() {
   // 全局快捷键处理
   useEffect(() => {
     const handleKeyboardShortcuts = (e: KeyboardEvent) => {
-      // 忽略输入框中的按键事件
-      if (
-        (e.target as HTMLElement).tagName === 'INPUT' ||
-        (e.target as HTMLElement).tagName === 'TEXTAREA'
-      )
-        return;
+      if (shouldIgnorePlayerShortcut(e)) return;
 
       // 上箭头 = 音量+
       if (e.key === 'ArrowUp') {
@@ -1308,7 +1265,9 @@ function LivePageClient() {
               <div className='md:ml-2 px-4 py-0 h-full rounded-xl bg-black/10 dark:bg-white/5 flex flex-col border border-white/0 dark:border-white/30 overflow-hidden'>
                 {/* 主要的 Tab 切换 */}
                 <div className='flex mb-1 -mx-6 flex-shrink-0'>
-                  <div
+                  <button
+                    type='button'
+                    aria-pressed={activeTab === 'channels'}
                     onClick={() => setActiveTab('channels')}
                     className={`flex-1 py-3 px-6 text-center cursor-pointer transition-all duration-200 font-medium
                       ${activeTab === 'channels'
@@ -1318,8 +1277,10 @@ function LivePageClient() {
                     `.trim()}
                   >
                     频道
-                  </div>
-                  <div
+                  </button>
+                  <button
+                    type='button'
+                    aria-pressed={activeTab === 'sources'}
                     onClick={() => setActiveTab('sources')}
                     className={`flex-1 py-3 px-6 text-center cursor-pointer transition-all duration-200 font-medium
                       ${activeTab === 'sources'
@@ -1329,7 +1290,7 @@ function LivePageClient() {
                     `.trim()}
                   >
                     直播源
-                  </div>
+                  </button>
                 </div>
 
                 {/* 频道 Tab 内容 */}
@@ -1471,10 +1432,12 @@ function LivePageClient() {
                         liveSources.map((source) => {
                           const isCurrentSource = source.key === currentSource?.key;
                           return (
-                            <div
+                            <button
                               key={source.key}
-                              onClick={() => !isCurrentSource && handleSourceChange(source)}
-                              className={`flex items-start gap-3 px-2 py-3 rounded-lg transition-all select-none duration-200 relative
+                              type='button'
+                              disabled={isSwitchingSource || isCurrentSource}
+                              onClick={() => handleSourceChange(source)}
+                              className={`flex w-full text-left items-start gap-3 px-2 py-3 rounded-lg transition-all select-none duration-200 relative
                                 ${isCurrentSource
                                   ? 'bg-green-500/10 dark:bg-green-500/20 border-green-500/30 border'
                                   : 'hover:bg-gray-200/50 dark:hover:bg-white/10 hover:scale-[1.02] cursor-pointer'
@@ -1499,7 +1462,7 @@ function LivePageClient() {
                               {isCurrentSource && (
                                 <div className='absolute top-2 right-2 w-2 h-2 bg-green-500 rounded-full'></div>
                               )}
-                            </div>
+                            </button>
                           );
                         })
                       ) : (
@@ -1569,7 +1532,6 @@ function LivePageClient() {
             {/* EPG节目单 */}
             <EpgScrollableRow
               programs={epgData?.programs || []}
-              currentTime={new Date()}
               isLoading={isEpgLoading}
             />
           </div>
